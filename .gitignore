@@ -1,0 +1,38 @@
+# Build outputs
+Debug/
+Release/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.map
+*.xex
+*.xdb
+*.pe
+*.pch
+*.idb
+*.tlog
+*.lastbuildstate
+*.unsuccessfulbuild
+*.cache
+*.log
+spa.bin
+# Visual Studio per-user files
+.vs/
+ipch/
+*.sdf
+*.suo
+*.opensdf
+*.vcxproj.user
+# Never commit game images or saves
+games/
+*.iso
+*.gcm
+*.ciso
+*.gcz
+*.rvz
+*.wbfs
+*.bin
+!data/sys/font_*.bin
+*.sav
+*.gci

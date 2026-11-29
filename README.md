@@ -1,0 +1,187 @@
+# HarissaCube
+
+A GameCube and Wii emulator for the Xbox 360 (RGH / JTAG consoles).
+
+HarissaCube is in **early development** (this is a beta); its builds are shared to get
+feedback from the community. Many GameCube games run at full speed, some are slow or have
+graphical glitches, and Wii support is newer: a few games run well, others are slow or do
+not start yet. Your reports are what will decide what gets fixed first.
+
+## Download
+
+Get the latest build from the [Releases](https://github.com/kernel64/HarissaCube/releases) page: the zip holds the
+`HarissaCube` folder to copy to the console and this documentation.
+
+## What you need
+
+- An Xbox 360 that runs unsigned code (RGH or JTAG) with a homebrew launcher
+  (Aurora, FreeStyle Dash, XeXMenu...).
+- Your own GameCube and Wii games, dumped from your discs.
+- No GameCube BIOS (IPL) and no Wii system files are needed: HarissaCube starts games by itself
+  and brings free replacement fonts.
+
+## Installation
+
+1. Extract the zip. You get a `HarissaCube` folder with `default.xex`, a `data` folder (the fonts
+   games need) and an empty `games` folder.
+2. Copy the whole `HarissaCube` folder to the console, for example to
+   `Hdd:\Emulators\HarissaCube` (with FTP or a USB stick).
+3. Put your games in `HarissaCube\games`.
+4. Launch `default.xex` from your launcher (in Aurora: add the folder to the
+   Homebrew paths, or browse to it with the file manager).
+
+On the first start, choose your language. The game list then shows your games, with their
+covers when the console has a network connection.
+
+### Game formats
+
+| Format | Notes |
+|---|---|
+| `.rvz` | Dolphin's compressed format (zstd or stored), GameCube and Wii. The best choice. |
+| `.iso`, `.gcm` | Plain GameCube disc images (less tested than `.rvz`). |
+| `.ciso`, `.gcz` | Compressed GameCube images (not tested on real images yet). |
+| `.zip` | One GameCube image per archive; unzipped once, next to the zip, on the first start. |
+
+Wii games must be `.rvz` (WIA and other Wii formats are not read yet).
+
+The Xbox 360's hard disk (FAT-X) does not take files over 4 GB, nor names over 42 characters or
+with commas. For a bigger image (a dual-layer Wii disc), split it: the first 4,000,000,000 bytes
+in `Name.rvz`, the rest in `Name.rvz.1` next to it; HarissaCube reads them as one file.
+
+## Controls
+
+**Game list**: A play, Y settings, X about, LT / RT previous / next letter, B add or remove a
+favourite (favourites are listed first), RB check the disc image, BACK quit to the dashboard.
+
+**In game**:
+
+| Buttons | Action |
+|---|---|
+| BACK | Emulator menu (resume, save / load state, state slot, settings, reset, back to the list, quit) |
+| BACK + RB | Save state in the current slot |
+| BACK + LB | Load state from the current slot |
+| BACK + D-pad | Change the save state slot |
+| BACK held (3 s) | Back to the game list |
+
+Up to 4 controllers are supported: Xbox controller *n* is GameCube port *n*. Every GameCube
+button can be remapped per player in **Settings > Controls** (select a button, press A, then
+the Xbox input); the same page sets the sticks, their dead zone, sensitivity and inverted axes,
+and rumble.
+
+### Wii games
+
+The Xbox controller plays a **Wii Remote**:
+
+- The remote is held **sideways** by default (as for New Super Mario Bros. Wii); **upright** is in
+  **Settings > Controls**. Games that use the Wii MotionPlus (Skyward Sword, Wii Sports Resort)
+  hold it upright.
+- The **pointer** is moved with a stick; a shake button shakes the remote.
+- **Extensions**: the Nunchuk and the Classic Controller are emulated. **Auto** plugs in what each
+  game needs (the Nunchuk for Super Mario Galaxy 2, for example); it can be changed in
+  **Settings > Controls**.
+- Every Wii Remote and extension button can be remapped there too (in a Wii game, or with LT / RT
+  from the game list).
+
+## Settings
+
+From the game list (Y) and from the in-game menu:
+
+- **Graphics**: presets (Original, Enhanced, Smooth, CRT), aspect ratio (4:3, 16:9, 16:9
+  stretched), picture size and position, brightness, V-Sync, texture filter, smooth scaling, edge
+  smoothing (FXAA), sharpening, blur, screen effects (scanlines, CRT, LCD grid).
+  **16:9** widens the game's own 3D view; its 2D overlay is stretched.
+- **30 FPS mode**: for the games that have such a mode (Mario Kart: Double Dash!!, Mario Kart Wii),
+  the game's own 30 FPS mode: steadier on the heaviest courses.
+- **Controls**: see above.
+- **CPU** (recompiler or interpreter, at the next start), **audio margin**, **Show FPS** (off, FPS,
+  or a panel with speed, CPU, RAM and resolution), **language**, **box art downloads**.
+- Settings are kept with **Save for all games** (or **Save for this game only** from the in-game
+  menu).
+
+## Box art
+
+When the console has a network connection, the game list downloads covers from GameTDB and
+keeps them in the `art` folder. **Settings > Box art downloads** turns it off; **Get box art for
+all games** fetches everything at once.
+
+## Updates
+
+When a newer release is out on GitHub, the game list says so. Download it from the
+[Releases](https://github.com/kernel64/HarissaCube/releases) page and replace `default.xex` (and
+`data`): your saves, memory card, settings and games are kept.
+
+## Files HarissaCube creates
+
+| Folder / file | Contents |
+|---|---|
+| `config\` | Settings (all games, and per game), favourites |
+| `states\` | Save states |
+| `MemoryCardA.raw` | The GameCube memory card (16 Mbit, created on first use) |
+| `nand\` | The Wii system memory: Wii game saves and settings |
+| `art\` | Box art cache |
+| `cache\` | Compiled shaders and other data that make the next start faster |
+| `harissacube.log` | Log of the last session (attach it to bug reports) |
+
+## Compatibility
+
+[COMPATIBILITY.md](COMPATIBILITY.md) lists the games tested so far and how they run.
+
+## Known issues
+
+- Many 3D games run below full speed in their heaviest scenes (F-Zero GX's races, Mario Golf,
+  Star Wars Rogue Leader, Donkey Kong Country Returns' island map, Xenoblade's battles).
+- The first time a scene is shown, its shaders are compiled: pictures can be missing or stutter
+  for a moment, then the shaders are kept for the next time.
+- When a game reaches new areas, its code is translated for the Xbox 360: a short slowdown, the
+  first time only in a session.
+- Wii support is recent: the Wii Remote is emulated from the Xbox controller, motion controls are
+  approximations, and some games do not start yet.
+
+## Reporting problems
+
+Please open an issue on <https://github.com/kernel64/HarissaCube/issues> with:
+
+- the game, its region and its format (`.rvz`, `.iso`...);
+- what happens and where (a photo or a video helps a lot);
+- the `harissacube.log` file from the emulator folder, taken right after the problem.
+
+A save state (BACK + RB) made just before the problem is very welcome too.
+
+## Support the project
+
+HarissaCube is free and always will be. It is built in my spare time: every game fixed means hours of tests on a real console. If it gives you good moments with your GameCube and Wii games and you would like to help it go further, a donation lets me spend more time on it: more games working, better speed, new features.
+
+Any amount helps, and thank you.
+
+### Donate in cryptocurrency
+
+| Currency | Network | Address |
+|---|---|---|
+| Tether (USDT) | TRON (TRC20) | `TMWW2XeV9kY1U9Cv4AeW9Z6oXnuxXyBut8` |
+| Bitcoin (BTC) | Bitcoin | `16GjM9aBDiTEkMyzcMq4sMWpdacc4zWkty` |
+| Ether (ETH) | Ethereum | `0xcb9b2f3563249c9508eae26af396f21926ec928c` |
+| Solana (SOL) | Solana | `mFxWKAEYnV5oKwYwtzmGCNfvWLNyqfL2FBWH3qSLSHU` |
+
+Send each currency only on the network shown on its line: coins sent on another network are lost. Check the address before you send: a transfer can't be cancelled.
+
+### Other ways to help
+
+- Star the repository on GitHub: it helps other players find it.
+- Report a bug in the [issues](https://github.com/kernel64/HarissaCube/issues), with a save state if you can: it is the fastest way to get a game fixed.
+- Tell other Xbox 360 players about HarissaCube.
+
+## Source code
+
+The source code is in this repository, under the GNU GPL version 2 only (see `LICENSE`);
+third-party components keep their own licenses (`THIRD_PARTY_NOTICES.txt`).
+How to build it: [BUILDING.md](BUILDING.md).
+
+## Credits
+
+HarissaCube is made by Mohamed Aymen (kernel64). Dolphin was studied for reference and
+the GameCube and Wii hardware behaviour, much of it ported and rewritten
+(see [CREDITS.md](CREDITS.md)). The interface comes from Harissa64. Third-party components and
+their notices are listed in `THIRD_PARTY_NOTICES.txt`.
+
+GameCube and Wii are trademarks of Nintendo. This project is not affiliated with Nintendo. Only
+play games you own.

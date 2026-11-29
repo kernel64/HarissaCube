@@ -1,0 +1,20 @@
+
+Microsoft Visual Studio Solution File, Format Version 11.00
+# Visual Studio 2010
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "harissacube", "harissacube.vcxproj", "{3B8E5C71-0D2A-4C69-A4F7-6E1B9D2C8A35}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Xbox 360 = Debug|Xbox 360
+		Release|Xbox 360 = Release|Xbox 360
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{3B8E5C71-0D2A-4C69-A4F7-6E1B9D2C8A35}.Debug|Xbox 360.ActiveCfg = Debug|Xbox 360
+		{3B8E5C71-0D2A-4C69-A4F7-6E1B9D2C8A35}.Debug|Xbox 360.Build.0 = Debug|Xbox 360
+		{3B8E5C71-0D2A-4C69-A4F7-6E1B9D2C8A35}.Release|Xbox 360.ActiveCfg = Release|Xbox 360
+		{3B8E5C71-0D2A-4C69-A4F7-6E1B9D2C8A35}.Release|Xbox 360.Build.0 = Release|Xbox 360
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal
