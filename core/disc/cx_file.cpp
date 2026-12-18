@@ -156,9 +156,17 @@ CxFile *cx_file_open(const char *path)
     {
         char name[600];
         size_t len = strlen(path);
-        if (f->n >= CX_FILE_MAX_PARTS || len + 8 > sizeof(name)) break;
+        int wbfs = len > 5 && (path[len - 5] == '.') && (path[len - 4] | 0x20) == 'w' && (path[len - 3] | 0x20) == 'b' &&
+                   (path[len - 2] | 0x20) == 'f' && (path[len - 1] | 0x20) == 's';
+        if (f->n >= CX_FILE_MAX_PARTS || len + 8 > sizeof(name) || (wbfs && f->n > 9)) break;
         memcpy(name, path, len);
-        sprintf(name + len, ".%d", f->n);
+        if (wbfs)
+        {
+            name[len - 1] = (char)('0' + f->n);
+            name[len] = 0;
+        }
+        else
+            sprintf(name + len, ".%d", f->n);
         p = part_open(name);
         if (!p) break;
         f->part[f->n] = p;

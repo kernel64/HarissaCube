@@ -14,6 +14,7 @@ struct CxWaitLoop
     u32 bytes;
     u32 idle;
     u32 spinMax, spinStep;
+    u32 leave;
 };
 
 struct CxGameProfile
@@ -38,7 +39,40 @@ struct CxGameProfile
     int gpuLatency;
     int gpuSnap;
     int texFullKb;
+    int codeCheck;
+    const u32 *patches;
+    int dspBeside;
+    int decMerge;
+    u32 copyRam;
+    int vtxParse;
+    int wiiWide;
+    u32 texFullFmt;
+    const u32 *codeSites;
+    int dlCheck;
+    u32 gpuLate;
+    const u32 *drawFn;
 };
+
+extern const u32 *g_cxPatches;
+extern int g_cxPatchesOff;
+extern int g_cxPatchSeen;
+
+enum
+{
+    CX_DOLPHIN_FPRF = 1,
+    CX_DOLPHIN_BBOX = 2,
+    CX_DOLPHIN_XFB_RAM = 4,
+    CX_DOLPHIN_EFB_RAM = 8,
+    CX_DOLPHIN_MMU = 16,
+    CX_DOLPHIN_DSP_LLE = 32,
+    CX_DOLPHIN_SINGLE_CORE = 64,
+    CX_DOLPHIN_FP_EXACT = 128
+};
+u32 cx_dolphin_db(const char *gameId, u32 rev, const u32 **lists, u32 maxLists, u32 *count);
+extern int g_cxDolphinDbOff;
+extern u32 g_cxDolphinFlags;
+extern const u32 *g_cxDbPatches[4];
+extern u32 g_cxDbPatchCount;
 
 const CxGameProfile *cx_game_profile(const char *gameId);
 

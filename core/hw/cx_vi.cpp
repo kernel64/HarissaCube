@@ -7,6 +7,14 @@
 
 #include "../common/cx_log.h"
 #include "../wii/cx_wii.h"
+#include "../system/cx_profile.h"
+#include "../common/cx_endian.h"
+#include "../gx/cx_gx.h"
+#include "../system/cx_diag.h"
+#include <stdio.h>
+#if !defined(_MSC_VER)
+#define _snprintf snprintf
+#endif
 
 enum
 {
@@ -175,6 +183,46 @@ int cx_vi_scanout(const CxSystem *s, u8 *rgb, u32 maxW, u32 maxH, u32 *outW, u32
     return 0;
 }
 
+static void apply_patches(CxSystem *s)
+{
+    const u32 *p;
+    u32 k;
+    for (k = 0; k < g_cxDbPatchCount; k++)
+        for (p = g_cxDbPatches[k]; p[0]; p += 4)
+        {
+            u32 phys = p[0] & 0x3FFFFFFFu, size = p[2] & 7, cur;
+            u8 *q;
+            static u32 told;
+            if (!cx_bus_ram_range(phys, size)) continue;
+            q = cx_ram(s, phys);
+            cur = size == 4 ? cx_load_be32(q) : size == 2 ? cx_load_be16(q) : q[0];
+            if (cur == p[1] || ((p[2] & 0x100) && cur != p[3])) continue;
+            if (size == 4) cx_store_be32(q, p[1]);
+            else if (size == 2) cx_store_be16(q, (u16)p[1]);
+            else q[0] = (u8)p[1];
+            cx_bus_code_written(&s->bus, phys, size);
+            if (told < 64)
+            {
+                told++;
+                CX_INFO("[patch] %08X: %0*X -> %0*X (Dolphin's database, frame %llu)", p[0], (int)size * 2, cur, (int)size * 2, p[1],
+                        (unsigned long long)s->frames);
+            }
+        }
+    for (p = g_cxPatches; p && p[0]; p += 3)
+    {
+        u32 phys = p[0] & 0x3FFFFFFFu;
+        u8 *q;
+        if (phys >= 0x01800000u - 4) continue;
+        q = s->bus.ram + phys;
+        if (cx_load_be32(q) == p[2] && !p[3]) g_cxPatchSeen = 1;
+        if (cx_load_be32(q) != p[1]) continue;
+        cx_store_be32(q, p[2]);
+        if (!p[3]) g_cxPatchSeen = 1;
+        cx_bus_code_written(&s->bus, phys, 4);
+        CX_INFO("[patch] %08X: %08X -> %08X (frame %llu)", p[0], p[1], p[2], (unsigned long long)s->frames);
+    }
+}
+
 void cx_vi_event(CxSystem *s)
 {
     CxVI *v = &s->vi;
@@ -188,6 +236,21 @@ void cx_vi_event(CxSystem *s)
         v->fields++;
         if (!(v->regs[DCR] & 4) && v->halfLine == 0) s->frames++;
         if (v->regs[DCR] & 4) s->frames++;
+        if (g_cxPatches || g_cxDbPatchCount) apply_patches(s);
+        cx_di_tick(s);
+        if (g_cxExcStorm)
+        {
+            char why[96];
+            u32 pc = g_cxExcStorm, phys = pc & 0x3FFFFFFFu, word = 0;
+            g_cxExcStorm = 0;
+            if ((pc & 0x80000000u) && cx_bus_is_ram(phys)) word = cx_load_be32(s->bus.ram + (phys & g_cxRamMask));
+            _snprintf(why, sizeof(why), "program exception storm at %08X (word %08X: no code there); now", pc, word);
+            why[sizeof(why) - 1] = 0;
+            cx_diag_halt(s, why);
+            if (!word) g_cxGameDead = pc;
+        }
+        if (g_cxGxRamQ) cx_gx_ramq_apply(s);
+        if (g_cxSpanProf) cx_spanprof_vi(s->frames);
         if (s->onField) s->onField(s->fieldCtx, s);
         if (g_cxWii) cx_wii_bt_field(s);
         v->nextSiPoll = v->halfLine + 7 * 2 + 1;

@@ -34,6 +34,8 @@ struct CxGcFile
     int isDir;
 };
 
+int cx_gc_files_cut(CxDisc *d, u64 *have, u64 *need);
+
 int cx_gc_fst_load(CxDisc *d, const CxGcHeader *h, CxGcFst *fst);
 void cx_gc_fst_free(CxGcFst *fst);
 int cx_gc_fst_find(const CxGcFst *fst, const char *path, CxGcFile *out);

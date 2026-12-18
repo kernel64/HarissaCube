@@ -11,6 +11,8 @@
 #include "../common/cx_endian.h"
 #include "../common/cx_log.h"
 #include "../hw/cx_hw.h"
+#include "../common/cx_atomic.h"
+#include "../system/cx_split.h"
 
 enum
 {
@@ -25,11 +27,28 @@ u32 g_cxGxEpoch;
 
 static u32 s_tlutHash[CX_TMEM_SIZE >> 9];
 
+static const u8 *s_tlutReplica;
+static const u32 *s_tlutReplicaHash;
+
 u32 cx_gx_tlut_hash(const CxGx *gx, const u8 *tlut)
 {
     u32 off = (u32)(tlut - gx->tmem);
-    return off < CX_TMEM_SIZE ? s_tlutHash[off >> 9] : 0;
+    if (off < CX_TMEM_SIZE) return s_tlutHash[off >> 9];
+    if (s_tlutReplica)
+    {
+        off = (u32)(tlut - s_tlutReplica);
+        if (off < CX_TMEM_SIZE) return s_tlutReplicaHash[off >> 9];
+    }
+    return 0;
 }
+
+void cx_gx_tlut_replica(const u8 *tmem, const u32 *hashes)
+{
+    s_tlutReplica = hashes ? tmem : NULL;
+    s_tlutReplicaHash = hashes;
+}
+
+const u32 *cx_gx_tlut_hashes(void) { return s_tlutHash; }
 
 int cx_gx_init(CxGx *gx)
 {
@@ -58,6 +77,7 @@ void cx_gx_free(CxGx *gx)
 void cx_gx_reset(CxGx *gx)
 {
     g_cxGxEpoch++;
+    cx_gx_preload_reset();
     memset(gx->color, 0, CX_EFB_W * CX_EFB_H * sizeof(u32));
     memset(gx->depth, 0, CX_EFB_W * CX_EFB_H * sizeof(u32));
     memset(gx->tmem, 0, CX_TMEM_SIZE);
@@ -294,6 +314,45 @@ static void clear_rect(CxSystem *s, const u32 *bp, Rect r)
     gx->clears++;
 }
 
+int g_cxRtSkip, g_cxRtSkipNow;
+volatile u32 g_cxRtViLines;
+u64 g_cxRtSkipped, g_cxRtStat[4];
+static u32 s_rtMulti, s_rtSeq;
+
+void cx_gx_rt_present(void) { g_cxRtStat[3]++; }
+
+static void rt_skip_next(const CxGxCopy *c)
+{
+    u32 lines = (u32)((float)c->h * c->yScale + 0.5f), vi = g_cxRtViLines;
+    g_cxRtStat[0]++;
+    if (!vi)
+    {
+        g_cxRtSkipNow = 0;
+        return;
+    }
+    if (lines + lines / 8 < vi)
+    {
+        static int logged;
+        if (g_cxRtSkip > 0 && logged < 4)
+        {
+            logged++;
+            CX_INFO("[gx] render frame skip: display copy of %u lines to %08X, the VI shows %u (a part of a picture: none dropped for a while)",
+                    lines, c->dest, vi);
+        }
+        s_rtMulti = 600;
+        g_cxRtStat[2]++;
+    }
+    else
+        g_cxRtStat[1]++;
+    if (s_rtMulti) s_rtMulti--;
+    if (g_cxRtSkip <= 0 || s_rtMulti)
+    {
+        g_cxRtSkipNow = 0;
+        return;
+    }
+    g_cxRtSkipNow = ++s_rtSeq % (u32)(g_cxRtSkip + 1) != 0;
+}
+
 static void hw_copy(CxSystem *s, const u32 *bp)
 {
     CxGxCopy c;
@@ -304,6 +363,12 @@ static void hw_copy(CxSystem *s, const u32 *bp)
     c.w = r.w;
     c.h = r.h;
     c.dest = (bp[BP_EFB_ADDR] << 5) & g_cxRamMask;
+    if (!((copy >> 14) & 1)) cx_gx_preload_copy(c.dest);
+    if (g_cxRtSkipNow && !((copy >> 14) & 1))
+    {
+        s->gx->textureCopies++;
+        return;
+    }
     c.stride = (bp[BP_EFB_STRIDE] & 0x3FF) << 5;
     c.toXfb = (copy >> 14) & 1;
     c.format = ((copy >> 4) & 7) | (((copy >> 3) & 1) << 3);
@@ -329,8 +394,21 @@ static void hw_copy(CxSystem *s, const u32 *bp)
     c.gamma = (copy >> 7) & 3;
     c.clampTB = copy & 3;
     c.filter = !c.toXfb && !c.half && (c.filtP || c.filtN || c.filtC != 64 || c.gamma);
+    c.drop = 0;
+    if (c.toXfb)
+    {
+        c.drop = g_cxGxDropXfb || g_cxRtSkipNow;
+        g_cxGxDropXfb = 0;
+        if (c.drop) g_cxXfbDropped++;
+        if (g_cxRtSkipNow) g_cxRtSkipped++;
+    }
     s->gxBackend->copy(s->gxBackend->user, &c);
-    if (c.toXfb) s->gx->xfbCopies++;
+    if (c.toXfb)
+    {
+        s->gx->xfbCopies++;
+        cx_gx_dec_frame();
+        rt_skip_next(&c);
+    }
     else s->gx->textureCopies++;
 }
 
@@ -366,6 +444,7 @@ static CX_NOINLINE void bp_work(CxSystem *s, u32 reg)
             for (i = 0; i + 4 <= n; i += 4)
                 h = (h ^ cx_load_be32(s->gx->tmem + dst + i)) * 16777619u;
             for (i = dst >> 9; i < (dst + n + 511) >> 9 && i < (CX_TMEM_SIZE >> 9); i++) s_tlutHash[i] = h;
+            if (s->gxBackend && s->gxBackend->tmemLoaded) s->gxBackend->tmemLoaded(s->gxBackend->user, dst, n, s->gx->tmem + dst, h);
         }
         return;
     }
@@ -411,6 +490,11 @@ void cx_gx_bp(CxSystem *s, u32 reg)
         }
         return;
     }
+    if (reg == 0x66 && g_cxTexQuickFmt)
+    {
+        g_cxTexInvalGen++;
+        s->gpu.bpGen++;
+    }
     if (reg == 0x55 || reg == 0x56)
     {
         u32 v = s->gpu.bpRegs[reg], k = reg == 0x55 ? 0 : 2;
@@ -419,5 +503,83 @@ void cx_gx_bp(CxSystem *s, u32 reg)
         if (g_cxBboxEnable) g_cxBboxActive = 1;
         return;
     }
+    if (reg == 0x63)
+    {
+        cx_gx_preload(s);
+        return;
+    }
     if (reg == BP_LOADTLUT1 || reg == BP_TRIGGER_COPY) bp_work(s, reg);
+}
+
+enum { RAMQ_N = 16, RAMQ_CAP = 128 * 1024 };
+struct RamQEntry
+{
+    volatile u32 ready;
+    u32 addr, len;
+    u64 frame;
+    u8 *data;
+};
+static RamQEntry s_ramq[RAMQ_N];
+static u32 s_ramqHead, s_ramqTail;
+volatile int g_cxGxRamQ;
+u32 g_cxGxRamQStats[3];
+
+void cx_gx_ramq_reset(void)
+{
+    u32 i;
+    for (i = 0; i < RAMQ_N; i++) s_ramq[i].ready = 0;
+    s_ramqHead = s_ramqTail = 0;
+    g_cxGxRamQ = 0;
+}
+
+u8 *cx_gx_ramq_begin(u32 addr, u32 len, u64 frame)
+{
+    RamQEntry *e = &s_ramq[s_ramqHead % RAMQ_N];
+    if (e->ready || !len || len > RAMQ_CAP)
+    {
+        g_cxGxRamQStats[1]++;
+        return NULL;
+    }
+    if (!e->data) e->data = (u8 *)malloc(RAMQ_CAP);
+    if (!e->data) return NULL;
+    e->addr = addr;
+    e->len = len;
+    e->frame = frame;
+    return e->data;
+}
+
+void cx_gx_ramq_commit(void)
+{
+    RamQEntry *e = &s_ramq[s_ramqHead % RAMQ_N];
+    cx_lwsync();
+    e->ready = 1;
+    s_ramqHead++;
+    g_cxGxRamQ = 1;
+}
+
+void cx_gx_ramq_apply(CxSystem *s)
+{
+    g_cxGxRamQ = 0;
+    cx_lwsync();
+    for (;;)
+    {
+        RamQEntry *e = &s_ramq[s_ramqTail % RAMQ_N];
+        u32 a, len;
+        if (!e->ready) break;
+        cx_lwsync();
+        a = e->addr & g_cxRamMask;
+        len = e->len;
+        if (s->frames - e->frame > 16 || a >= g_cxRamAlloc || len > g_cxRamAlloc - a) g_cxGxRamQStats[2]++;
+        else
+        {
+            cx_bus_code_written(&s->bus, a, len);
+            memcpy(cx_ram(s, a), e->data, len);
+            cx_bus_mark(&s->bus, a & ~31u, len + (a & 31));
+            if (g_cxSplitOn) cx_split_bulk(s, a, len);
+            g_cxGxRamQStats[0]++;
+        }
+        cx_lwsync();
+        e->ready = 0;
+        s_ramqTail++;
+    }
 }

@@ -18,9 +18,21 @@
 
 #define CX_JIT_MAX_INSNS 64
 #define CX_JIT_MAX_SEG 8
+#define CX_JIT_CKSITES 32
 #define CX_JIT_GATHER_MAX 4096
 #define CX_JIT_HASH_SIZE 65536
 #define CX_JIT_MAX_MEM (32u * 1024u * 1024u)
+#define CX_JIT_DENSE_FMSTUB 1u
+#define CX_JIT_DENSE_EXITSTUB 2u
+#define CX_JIT_DENSE_STWU 8u
+#define CX_JIT_DENSE_SPRMOVE 16u
+#define CX_JIT_DENSE_LISCLR 32u
+#define CX_JIT_DENSE_ICXOR 64u
+#define CX_JIT_DENSE_CARRYIN 256u
+#define CX_JIT_DENSE_GUARDREC 512u
+#define CX_JIT_DENSE_MCRXR 1024u
+#define CX_JIT_DENSE_DEFAULT (CX_JIT_DENSE_FMSTUB | CX_JIT_DENSE_EXITSTUB | CX_JIT_DENSE_STWU | CX_JIT_DENSE_SPRMOVE | \
+                              CX_JIT_DENSE_LISCLR | CX_JIT_DENSE_ICXOR | CX_JIT_DENSE_CARRYIN | CX_JIT_DENSE_MCRXR)
 #define CX_JIT_RET_SIZE 16384
 #define CX_JIT_EDGE_SIZE (1u << 20)
 
@@ -32,6 +44,20 @@ struct CxJitRet
 
 struct CxSystem;
 struct CxJitBlock;
+
+struct CxJitCodeDiag
+{
+    u64 calls[8], drops[8], bytes[8], ticks[8];
+    u64 again[4], sameBy[8];
+    u64 vmFlush[2], vmTicks;
+    u64 pageWalk;
+    int logLeft;
+    u32 runSrc, runPage, runCalls, runDrops, runPc, runLr, runLen;
+    u32 mask;
+    u32 *tab;
+};
+int cx_jit_code_diag(struct CxJit *j, int logLines);
+int cx_jit_revive_setup(struct CxJit *j);
 
 struct CxJitStats
 {
@@ -53,9 +79,11 @@ struct CxJitStats
     u64 codeStores, codeStoreInvals, ticksCodeStores;
     u64 ticksIoStores;
     u64 ioLoads;
-    u32 ioHistAddr[32];
-    u64 ioHistN[32], ioHistTicks[32];
+#define CX_JIT_IOHIST 96
+    u32 ioHistAddr[CX_JIT_IOHIST];
+    u64 ioHistN[CX_JIT_IOHIST], ioHistTicks[CX_JIT_IOHIST];
     u64 guardFails;
+    u64 revived, revivedMoved, reviveMiss, ticksRevive;
     u64 codeBytes;
     u64 ticksPass0, ticksPass1, ticksIcache, ticksAdd, compiles, ticksReset;
     u64 cpTicks[2][6];
@@ -63,9 +91,13 @@ struct CxJitStats
     u64 fmFaults;
     u64 idleSkips, idleCycles;
     u64 pollSkips, pollCycles;
+    u64 pollCharged, pollChargeCycles;
+    u64 yieldIdleSeen;
     u64 leafJoins;
+    u64 joinKnowLabels, joinKnowRetries;
     u64 flushLoops;
     u64 sqrtCalls;
+    u64 div64Calls;
     u64 mutexCalls;
     u64 nativeLoopRefused;
     u64 nativeLoops, nativeLoopIters;
@@ -75,6 +107,7 @@ struct CxJitStats
     u64 ndJudgeCalls, ndJudgeNodes;
     u64 memcpyCalls, memcpyBytes, memcpyGuest, memcpyCode, memcpyVm;
     u64 spinHist[6];
+    u64 waitLeaves;
     u64 waitSkips, waitCycles;
     u64 yieldSkips, yieldCycles;
     u64 exitIdle, exitEvent, exitOther;
@@ -127,6 +160,7 @@ struct CxJit
     u64 retRun[2];
     u64 chainRun[2];
     u64 icMiss;
+    u64 l1StubRuns, vmStubRuns;
     int diag;
     u32 *diagSlot;
     void *volatile profBlock;
@@ -151,11 +185,14 @@ struct CxJit
     u8 *gatherPtr;
     int gatherWin;
     int niFlush;
+    int cardOn;
     int noHpStores;
     int r1h, r1hOn;
     int downCount;
     int fastMem;
     u32 *fmTab, fmCount, fmCap;
+    u32 dense;
+    u32 exitStubAt;
     u32 *fmLearn, fmLearnCap, fmLearnCount, fmLearnNew;
     int stdMap;
     u32 stdMapGen;
@@ -182,6 +219,10 @@ struct CxJit
     void (*enter)(struct CxJit *j, u32 *body);
     void (*g4qKernel)(float *rec, u32 count);
     u64 g4qDesc[3];
+    void (*mhKernel)(float *rec, u32 count, u8 *ram);
+    u64 mhDesc[3];
+    void (*ggsKernel)(float *rec, u32 count);
+    u64 ggsDesc[3];
     u32 *rtExit;
     u32 *rtExitR3;
     u32 *rtExitSlow;
@@ -200,6 +241,11 @@ struct CxJit
     CxJitStats stats;
     int noNative;
     int checkStores;
+    u32 staleSeen;
+    u32 ckSite[CX_JIT_CKSITES];
+    u32 ckSiteN;
+    u32 storePc;
+    u32 ckLogged;
     int noChain;
     u32 leafMax;
     int noFollow;
@@ -228,8 +274,18 @@ struct CxJit
     u32 ndHead[8], ndCount[8], ndUses[8], ndNext;
     int pollSkip;
     u32 pollPc;
+    int pollCharge;
+    u32 pollTabPc[16], pollTabVal[16], pollTabVal2[16], pollTabN[16], pollTabSig[16];
+    u64 pollTabLast[16];
+    u32 pollTold, pollToldPc[4];
+    int yieldAuto;
+    int yieldGap;
+    u32 yieldAutoN;
+    u64 yieldAutoFrom, yieldLast, yieldLastCharge;
     int ioLog;
     u32 ioLogSeq;
+    struct CxJitCodeDiag *codeDiag;
+    u32 diagSrc;
     int fpEnNative;
     int dmalNative;
     int strNative;
@@ -241,6 +297,8 @@ struct CxJit
     int leafJoins;
     int vmNoChain, vmKeepHp, vmIdleOld;
     struct CxJitBlock **vmChained;
+    int vmClassOn;
+    struct CxJitBlock *vmClass[64];
     u32 vmChainedCount, vmChainedOver;
     int vmInline;
     int vmMode;
@@ -255,6 +313,12 @@ struct CxJit
     int fpccAlways;
     int loopCopy;
     int cacheLoops;
+    int revive;
+    u8 *srcWords;
+    u32 srcUsed, srcCap;
+    u32 segFree;
+    u32 linkFree, linkFreeCount;
+    int dropNoRevive;
     int polyIC;
     int linkSuffix;
     int replay;
@@ -274,6 +338,7 @@ struct CxJit
     int noStopAtBlock;
     int joins;
     int joinResume;
+    int joinKnow;
     int fpscrNative;
     const u32 *bcHint;
     u32 bcHintCount;
@@ -303,6 +368,9 @@ struct CxJit
     u32 edgePrev;
     u32 *helperPcHist;
     u64 (*clock)(void);
+    int eeHook;
+    int secondary;
+    int noIdle;
     CxJitBlock *hash[CX_JIT_HASH_SIZE];
     struct CxJitRet retArr[CX_JIT_RET_SIZE];
 };
@@ -311,11 +379,16 @@ int cx_jit_prof_load(CxJit *j, const void *data, u32 n);
 
 void cx_jit_dead_regs(int (*word)(void *ctx, u32 pc, u32 *op), void *ctx, u32 pc, u32 *gdead, u32 *f0dead, u32 *f1dead);
 int cx_jit_init(struct CxSystem *sys, void *execMem, u32 size, void (*flushIcache)(void *addr, u32 len));
+int cx_jit_init_secondary(struct CxSystem *sys, void *execMem, u32 size, void (*flushIcache)(void *addr, u32 len));
+extern void (*g_cxJitLock)(CxJit *j, int on);
 u32 cx_jit_fm_export(CxJit *j, u32 *out, u32 max);
 void cx_jit_fm_import(CxJit *j, const u32 *pcs, u32 n);
 void cx_jit_free(struct CxSystem *sys);
 void cx_jit_reset(CxJit *j);
+u32 cx_jit_verify(CxJit *j);
 void cx_jit_set_pins(CxJit *j, u32 n);
+void cx_jit_copy_config(CxJit *dst, const CxJit *src);
+void cx_jit_ck_sites(CxJit *j, const u32 *pcs);
 void cx_jit_set_pins_lr(CxJit *j, u32 n, int lr);
 void cx_jit_set_fpins(CxJit *j, u32 n);
 void cx_jit_run(struct CxSystem *sys, u64 cycles);

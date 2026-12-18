@@ -108,8 +108,9 @@ CxDisc *cx_gcz_open(CxFile *file, const u8 *head, u32 headLen, char *err, size_t
     if (d->blockSize == 0 || d->blockSize > 0x1000000 || d->numBlocks == 0 ||
         (u64)d->numBlocks * d->blockSize < d->size || d->dataOffset + d->compressedSize > cx_file_size(file))
     {
+        int cut = d->blockSize && d->blockSize <= 0x1000000 && d->numBlocks && (u64)d->numBlocks * d->blockSize >= d->size;
         delete d;
-        cx_disc_set_error(err, errSize, "GCZ header invalid");
+        cx_disc_set_error(err, errSize, cut ? "GCZ file truncated" : "GCZ header invalid");
         return NULL;
     }
     tables = (u8 *)malloc((size_t)tableSize);

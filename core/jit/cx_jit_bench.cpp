@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "cx_jit_bench.h"
 
+#include <math.h>
 #include <string.h>
 
 #include "cx_jit.h"
@@ -626,6 +627,98 @@ static void h_frsp(CxPpcCode *c, u32 k, u64 here) { (void)k; (void)here; ppc_put
 static void h_fplhs(CxPpcCode *c, u32 k, u64 here) { (void)k; (void)here; ppc_stfd(c, 1, 0, 4); ppc_lfd(c, 1, 0, 4); }
 static void h_fp2int(CxPpcCode *c, u32 k, u64 here) { (void)k; (void)here; ppc_stfd(c, 1, 0, 4); ppc_ld(c, 5, 0, 4); ppc_add(c, 6, 6, 5); }
 
+static void h_fctiw_now(CxPpcCode *c, u32 k, u64 here)
+{
+    u32 at;
+    (void)k; (void)here;
+    ppc_fctiwz(c, 0, 1);
+    ppc_addi(c, 9, 4, 2048 + 4);
+    ppc_stfiwx(c, 0, 0, 9);
+    ppc_lwz(c, 5, 2048 + 4, 4);
+    ppc_lis(c, 7, (s32)(s16)0xFFF8);
+    ppc_cmpwi(c, 0, 5, 0);
+    at = ppc_bc_fwd(c, 4, 0, PPC_EQ);
+    ppc_stfd(c, 1, 2048 + 8, 4);
+    ppc_lwz(c, 6, 2048 + 8, 4);
+    ppc_rlwinm(c, 6, 6, 1, 31, 31);
+    ppc_or(c, 7, 7, 6);
+    ppc_patch_here(c, at);
+    ppc_stw(c, 7, 2048, 4);
+    ppc_lfd(c, 12, 2048, 4);
+    ppc_stfd(c, 12, 2304, 4);
+}
+static void h_fctiw_new(CxPpcCode *c, u32 k, u64 here)
+{
+    u32 at;
+    (void)k; (void)here;
+    ppc_fctiwz(c, 12, 1);
+    ppc_fabs(c, 0, 1);
+    ppc_fcmpu(c, 0, 0, 2);
+    at = ppc_bc_fwd(c, 12, 0, PPC_LT);
+    ppc_patch_here(c, at);
+    ppc_stfd(c, 12, 2304, 4);
+}
+static void h_fctiw_stfd(CxPpcCode *c, u32 k, u64 here)
+{
+    u32 at;
+    (void)k; (void)here;
+    ppc_fctiwz(c, 12, 1);
+    ppc_fabs(c, 0, 1);
+    ppc_fcmpu(c, 0, 0, 2);
+    at = ppc_bc_fwd(c, 12, 0, PPC_LT);
+    ppc_lis(c, 7, (s32)(s16)0xFFF8);
+    ppc_stfd(c, 12, 2048, 4);
+    ppc_stw(c, 7, 2048, 4);
+    ppc_lfd(c, 12, 2048, 4);
+    ppc_patch_here(c, at);
+    ppc_stfd(c, 12, 2304, 4);
+}
+static void h_fctiw_stfiwx(CxPpcCode *c, u32 k, u64 here)
+{
+    u32 at;
+    (void)k; (void)here;
+    ppc_fctiwz(c, 12, 1);
+    ppc_fabs(c, 0, 1);
+    ppc_fcmpu(c, 0, 0, 2);
+    at = ppc_bc_fwd(c, 12, 0, PPC_LT);
+    ppc_lis(c, 7, (s32)(s16)0xFFF8);
+    ppc_addi(c, 9, 4, 2048 + 4);
+    ppc_stfiwx(c, 12, 0, 9);
+    ppc_stw(c, 7, 2048, 4);
+    ppc_lfd(c, 12, 2048, 4);
+    ppc_patch_here(c, at);
+    ppc_stfd(c, 12, 2304, 4);
+}
+
+static void h_force25_now(CxPpcCode *c, u32 k, u64 here)
+{
+    (void)k; (void)here;
+    ppc_lfd(c, 0, 816, 4);
+    ppc_lfd(c, 9, 824, 4);
+    ppc_lfd(c, 10, 832, 4);
+    ppc_fmul(c, 4, 1, 0);
+    ppc_fsub(c, 5, 4, 1);
+    ppc_fsub(c, 6, 4, 5);
+    ppc_fabs(c, 7, 1);
+    ppc_fsub(c, 8, 7, 9);
+    ppc_put(c, ppc_a(63, 6, 8, 6, 1, 23));
+    ppc_fsub(c, 8, 10, 7);
+    ppc_put(c, ppc_a(63, 6, 8, 6, 1, 23));
+    ppc_fmuls(c, 1, 3, 6);
+    ppc_fmr(c, 1, 2);
+}
+static void h_force25_frsp(CxPpcCode *c, u32 k, u64 here)
+{
+    u32 at;
+    (void)k; (void)here;
+    ppc_frsp(c, 0, 1);
+    ppc_fcmpu(c, 0, 0, 1);
+    at = ppc_bc_fwd(c, 4, 0, PPC_EQ);
+    ppc_patch_here(c, at);
+    ppc_fmuls(c, 1, 3, 1);
+    ppc_fmr(c, 1, 2);
+}
+
 static const HostPattern s_host[] = {
     { "h_empty", h_empty },
     { "h_addchain", h_addchain },
@@ -671,6 +764,12 @@ static const HostPattern s_host[] = {
     { "h_frsp", h_frsp },
     { "h_fplhs", h_fplhs },
     { "h_fp2int", h_fp2int },
+    { "h_fctiw_now", h_fctiw_now },
+    { "h_fctiw_new", h_fctiw_new },
+    { "h_fctiw_stfd", h_fctiw_stfd },
+    { "h_fctiw_stfiwx", h_fctiw_stfiwx },
+    { "h_force25_now", h_force25_now },
+    { "h_force25_frsp", h_force25_frsp },
     { "h_d_rlwinm", d_rlwinm },
     { "h_d_clrlwi", d_clrlwi },
     { "h_d_clrldi", d_clrldi },
@@ -793,6 +892,9 @@ static int host_bench(CxSystem *s, u64 (*clock)(void), double cyclesPerTick, con
 #endif
             buf[100] = 0x3FF0000000000000ull;
             buf[101] = 0x3FE0000000000000ull;
+            buf[102] = 0x41B0000001000000ull;
+            buf[103] = 0x03F0000000000000ull;
+            buf[104] = 0x7E70000000000000ull;
             fn(1000, buf);
             t0 = clock();
             fn(iters, buf);
@@ -906,8 +1008,96 @@ static void tr_bench(CxSystem *s, u64 (*clock)(void), double cyclesPerTick)
     }
 }
 
+static u64 gekko_fctiw(double b, int mode)
+{
+    u64 bits;
+    double r;
+    u32 v;
+    memcpy(&bits, &b, 8);
+    if (b != b) v = 0x80000000u;
+    else
+    {
+        if (mode == 1) r = b < 0 ? ceil(b) : floor(b);
+        else
+        {
+            double big = (bits >> 63) ? -4503599627370496.0 : 4503599627370496.0;
+            r = (b < 0 ? -b : b) >= 4503599627370496.0 ? b : (b + big) - big;
+        }
+        if (r >= 2147483648.0) v = 0x7FFFFFFFu;
+        else if (r < -2147483648.0) v = 0x80000000u;
+        else v = (u32)(s32)r;
+    }
+    return 0xFFF8000000000000ull | v | ((v == 0 && (bits >> 63)) ? 0x100000000ull : 0);
+}
+
+static void fctiw_probe(CxSystem *s)
+{
+    static const u64 in[] = {
+        0x0000000000000000ull, 0x8000000000000000ull, 0x3FD3333333333333ull, 0xBFD3333333333333ull,
+        0x3FE0000000000000ull, 0xBFE0000000000000ull, 0x3FE6666666666666ull, 0xBFE6666666666666ull,
+        0x3FF0000000000000ull, 0xBFF0000000000000ull, 0x3FF8000000000000ull, 0xBFF8000000000000ull,
+        0x4004000000000000ull, 0xC004000000000000ull, 0x40FE240B33333333ull, 0xC0FE240B33333333ull,
+        0x41DFFFFFFFC00000ull, 0x41E0000000000000ull, 0xC1E0000000000000ull, 0xC1E0000000200000ull,
+        0x7E37E43C8800759Cull, 0xFE37E43C8800759Cull, 0x7FF0000000000000ull, 0xFFF0000000000000ull,
+        0x7FF8000000000000ull, 0xFFF8000000000000ull, 0x7FF4000000000000ull, 0x0000000000000001ull,
+        0x8000000000000001ull, 0x3FEFFFFFFFFFFFFFull, 0xBFEFFFFFFFFFFFFFull };
+    const u32 n = sizeof(in) / sizeof(in[0]);
+    static u64 buf[3 * 64];
+    CxJit *j = s->jit;
+    CxPpcCode cc, *c = &cc;
+    u32 *code = (u32 *)(j->mem + j->memSize - 65536), i, bad = 0;
+    c->buf = code;
+    c->pos = 0;
+    c->cap = 65536 / 4;
+    c->overflow = 0;
+    for (i = 0; i < n; i++)
+    {
+        ppc_lfd(c, 1, (s32)(8 * i), 4);
+        ppc_fctiwz(c, 2, 1);
+        ppc_stfd(c, 2, (s32)(8 * (64 + i)), 4);
+        ppc_put(c, (63u << 26) | (2u << 21) | (1u << 11) | (14u << 1));
+        ppc_stfd(c, 2, (s32)(8 * (128 + i)), 4);
+    }
+    ppc_blr(c);
+    if (j->flushIcache) j->flushIcache(code, c->pos * 4);
+    for (i = 0; i < n; i++) buf[i] = in[i];
+    {
+#if defined(CX_JIT_ABI_ELFV1)
+        static u64 desc[3];
+        typedef void (*Fn)(u32 n, void *b);
+        Fn fn;
+        desc[0] = (u64)(uintptr_t)code;
+        desc[1] = ((const u64 *)(uintptr_t)&cx_jit_bench)[1];
+        desc[2] = 0;
+        fn = (Fn)(void *)desc;
+#else
+        typedef void (*Fn)(u32 n, void *b);
+        Fn fn = (Fn)(void *)code;
+#endif
+        fn(0, buf);
+    }
+    for (i = 0; i < n; i++)
+    {
+        double d;
+        u64 ez, ew;
+        memcpy(&d, &in[i], 8);
+        ez = gekko_fctiw(d, 1);
+        ew = gekko_fctiw(d, 0);
+        if (buf[64 + i] != ez || buf[128 + i] != ew) bad++;
+        CX_INFO("[jitbench] fctiwprobe %016llX: fctiwz host %016llX gekko %016llX%s | fctiw host %016llX gekko %016llX%s",
+                (unsigned long long)in[i], (unsigned long long)buf[64 + i], (unsigned long long)ez, buf[64 + i] == ez ? "" : " DIFF",
+                (unsigned long long)buf[128 + i], (unsigned long long)ew, buf[128 + i] == ew ? "" : " DIFF");
+    }
+    CX_INFO("[jitbench] fctiwprobe: %u of %u inputs differ from the Gekko", bad, n);
+}
+
 int cx_jit_bench(CxSystem *s, u64 (*clock)(void), double cyclesPerTick, u64 guestCycles, const char *only)
 {
+    if (s->jit && only && !strcmp(only, "h_fctiwprobe"))
+    {
+        fctiw_probe(s);
+        return 0;
+    }
     if (s->jit && only && !strcmp(only, "h_tr"))
     {
         tr_bench(s, clock, cyclesPerTick);

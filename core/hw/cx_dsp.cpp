@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "cx_hw.h"
 #include "../wii/cx_wii.h"
+#include "../system/cx_split.h"
 
 #include <string.h>
 
@@ -149,6 +150,7 @@ static void set_ucode(CxSystem *s, int kind, u32 crc)
         worker_deliver(s, 1);
     }
     d->mailCount = 0;
+    d->pendingIntBits &= (u16)~C_DSP;
     d->ucode = kind;
     d->ucodeCrc = crc;
     d->romNextParam = 0;
@@ -464,7 +466,30 @@ static void aram_dma(CxSystem *s)
     u32 count = d->aramCount & 0x03FFFFE0, toRam = (d->aramCount >> 31) & 1;
     u32 mm = d->aramMMAddr & 0x03FFFFE0, ar = d->aramARAddr & 0x03FFFFE0, i;
     d->control |= C_DMA_STATE;
-    if (toRam) cx_bus_code_written(&s->bus, mm, count);
+    if (toRam)
+    {
+        g_cxCodeSrc = CX_CODE_SRC_ARAM;
+        cx_bus_code_written(&s->bus, mm, count);
+        g_cxCodeSrc = 0;
+    }
+    if (g_cxWii)
+    {
+        static int told;
+        if (!told) { told = 1; CX_INFO("[dsp] ARAM DMA in Wii mode (MEM2 side): %u bytes, %s, ARAM %08X, RAM %08X", count, toRam ? "to RAM" : "from RAM", ar, mm); }
+        if (!toRam)
+        {
+            g_cxCodeSrc = CX_CODE_SRC_ARAM;
+            cx_bus_code_written(&s->bus, 0x10000000u + (ar & 0x03FFFFE0), count);
+            g_cxCodeSrc = 0;
+        }
+        for (i = 0; i < count; i++)
+        {
+            u8 *m2 = cx_ram(s, 0x10000000u + ((ar + i) & 0x03FFFFFF));
+            if (toRam) *cx_ram(s, mm + i) = *m2;
+            else *m2 = *cx_ram(s, mm + i);
+        }
+    }
+    else
     for (i = 0; i < count; i++)
     {
         u32 a = (ar + i) & 0x03FFFFFF;
@@ -472,6 +497,8 @@ static void aram_dma(CxSystem *s)
         if (toRam) *cx_ram(s, mm + i) = d->aram[a];
         else d->aram[a] = *cx_ram(s, mm + i);
     }
+    if (toRam) cx_bus_mark(&s->bus, mm & 0x01FFFFE0, count);
+    if (toRam && g_cxSplitOn) cx_split_bulk(s, mm & 0x01FFFFE0, count);
     d->aramMMAddr = mm + count;
     d->aramARAddr = ar + count;
     d->aramCount &= 0x80000000u;
@@ -608,6 +635,7 @@ void cx_dsp_reset(CxSystem *s)
     u8 *aram = d->aram;
     memset(d, 0, sizeof(*d));
     d->aram = aram;
+    if (aram) memset(aram, 0, 16 << 20);
     d->aramMode = 1;
     d->aramRefresh = 156;
     d->control = C_HALT | C_INIT;

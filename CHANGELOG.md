@@ -1,5 +1,75 @@
 # Changes
 
+## 0.2.0 beta (2026-12-18)
+
+**Faster games**
+
+- When the Xbox 360 cannot keep up, some games now get a slower emulated CPU, set to what the
+  console can run. Their world still moves at the right pace, and they play at full speed.
+- Donkey Kong Country Returns: the island map and level 1-1 at full speed. Super Mario Galaxy 2
+  is faster too (its first town about 55% -> 65%). Both skip some of their pictures when the
+  console falls behind; the game itself keeps its speed.
+- Super Mario Sunshine: Delfino Plaza about 70% -> 88% (the game's drawing runs on a second
+  emulated CPU; USA version).
+- Games whose graphics are the slow part draw on a second Xbox 360 core when it helps (Metroid
+  Prime, Paper Mario, Melee's Fountain of Dreams, Four Swords...).
+- Movies: Battle Stadium D.O.N's intro and the Resident Evil 4 Bonus Disc's trailers much faster;
+  Soulcalibur II's opening movie a little faster (#45).
+- Also faster: F-Zero GX races (about 59% -> 81%), Wave Race: Blue Storm, Soulcalibur II's fights,
+  Animal Crossing: City Folk (#1), Batman: The Brave and the
+  Bold (#33), Metal Slug Anthology (#6), SpongeBob's Atlantis SquarePantis, Paper Mario, Xenoblade's
+  battles, Star Wars Rogue Leader.
+
+**Games that start or work now**
+
+- Animal Crossing (Europe, #2).
+- Metal Gear Solid: The Twin Snakes (#55), Eternal Darkness, Nicktoons: Battle for Volcano
+  Island (#17), Monster House (#18), Barnyard (GameCube, #14), Taz: Wanted (#19), Soulcalibur II
+  (#45: no more long black screen), Rayman 3 and Rayman Arena.
+- Wii: Pandora's Tower (#39, #48), Klonoa (#49), Kirby's Return to Dream Land (#10, #34), Batman:
+  The Brave and the Bold (#33), Metal Slug Anthology (no more console freeze, #6), SpongeBob's
+  Globs of Doom (no more frozen pictures, #15), Animal Crossing: City Folk (#1).
+- New Super Mario Bros. Wii: coins and ? blocks turn, short shakes are no longer lost (#26, #31).
+- Graphics fixed in Resident Evil 4, Metroid Prime, Wave Race (black squares), Need for Speed:
+  Underground 2, Monster House, Paper Mario's boat, Battle Stadium D.O.N, Pokémon Colosseum, Star
+  Wars Rogue Leader and others.
+- Games on several discs (Resident Evil 4, for example) are one entry in the list; the
+  disc changes by itself when the game asks, or from the menu (**Change disc**).
+- A game that cannot start now says why: a file that cannot be read, an incomplete copy, or a
+  crash. If a game's start ends the emulator twice, the next start uses a safe mode.
+
+**New settings**
+
+- **CPU clock** (per game): Auto, or 100% down to 30% (#57).
+- **Render frame skip**: Off, Auto or 1/2, for games whose graphics are the slow part.
+- **Disc speed**: Fast, or Accurate (loading times as on a real console, #59).
+- **Log**: Full, Errors only or Off (#47). No log is written by default.
+- **Games list view**: Covers or List (#51). LB filters the list: All, GameCube or Wii.
+- Wii controls: **Pointer mode** Relative or Absolute (#52), **Invert** for the pointer, and
+  **Tilt** with a stick (the tilting platforms of New Super Mario Bros. Wii, #23, #60).
+- The in-game menu shows whether each save state slot is **Saved** or **Empty**.
+
+**Game files**
+
+- Wii games in every format: `.iso`, `.wbfs` (also split), `.ciso`, `.gcz` and `.wia`, as well as
+  `.rvz`. No need to convert your games any more (#5, #58).
+- `.wia` images also work for GameCube games.
+- `.zip` files over 4 GB, and Wii games inside a `.zip`: a big image is split in pieces the hard
+  disk accepts when it is unzipped.
+
+**Other fixes**
+
+- The games list shows about 2 seconds sooner when HarissaCube starts (from the second start on).
+- No more console freeze when a game's sound starts (some games), when a game is closed after
+  Barnyard, or after Rayman's intro.
+- If the console hangs while a game closes, the step is written to `cache\exit_trace.txt`.
+
+**Good to know**
+
+- The first time a new scene appears, some parts of it can be missing for a moment and show up
+  little by little: the graphics it needs are being prepared. They are saved for each game, so the
+  next time the scene appears complete at once. After an update, some may be prepared again once.
+
 ## 0.1.0 beta (2026-11-29)
 
 The first public build of HarissaCube.

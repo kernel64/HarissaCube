@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mohamed Aymen
 // SPDX-License-Identifier: GPL-2.0-only
 #include "cx_hw.h"
+#include "../system/cx_split.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -345,7 +346,13 @@ void cx_memcard_dma(CxSystem *s, int slot, u32 addr, u32 len, int write)
         else *p = m->data[a];
     }
     if (write) changed(s, m);
-    else cx_bus_code_written(&s->bus, addr, len);
+    else
+    {
+        g_cxCodeSrc = CX_CODE_SRC_EXI;
+        cx_bus_code_written(&s->bus, addr, len);
+        g_cxCodeSrc = 0;
+        if (g_cxSplitOn) cx_split_bulk(s, addr & 0x01FFFFFF, len);
+    }
     m->xferDoneAt = s->cpu.cycles + (u64)len * (cx_hz() / (write ? WRITE_RATE : READ_RATE));
     schedule(s, slot);
 }

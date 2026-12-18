@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "cx_gekko.h"
 #include "cx_fpu.h"
+#include "../system/cx_core2.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -91,6 +92,9 @@ int g_cxFastIgnoreEnables = 1;
 int g_cxYieldIdleForce = -1;
 int g_cxSearchNone, g_cxSearchNoneForce = -1;
 int g_cxDrawSkip, g_cxFrameSkip;
+const u32 *g_cxDrawFn;
+u32 g_cxDrawFnPc;
+int g_cxIcbiLog;
 int g_cxFprf;
 
 static CX_INLINE float force_single(const CxGekko *c, u32 fpscr, double d)
@@ -326,10 +330,11 @@ static void locked_cache_dma(CxGekko *c)
     u32 dmau = c->spr[CX_SPR_DMAU], dmal = c->spr[CX_SPR_DMAL];
     u32 mem = dmau & 0xFFFFFFE0u, lc = dmal & 0xFFFFFFE0u;
     u32 len = (((dmau & 0x1F) << 2) | ((dmal >> 2) & 3)), k;
+    u32 dmaMask = g_cxWii ? 0x1FFFFFFFu : 0x0FFFFFFFu;
     if (!len) len = 128;
     len *= 32;
-    mem &= 0x0FFFFFFF;
-    if (mem + len <= g_cxRamAlloc)
+    mem &= dmaMask;
+    if (g_cxWii ? cx_bus_ram_range(mem, len) : mem + len <= g_cxRamAlloc)
     {
         u8 *ram = c->bus->ram;
         u8 *l1 = c->bus->l1;
@@ -341,15 +346,20 @@ static void locked_cache_dma(CxGekko *c)
             else memcpy(ram + mem + k, l1 + off, n);
             k += n;
         }
-        if (!(dmal & 0x10)) cx_bus_code_written(c->bus, mem, len);
+        if (!(dmal & 0x10))
+        {
+            g_cxCodeSrc = CX_CODE_SRC_LCDMA;
+            cx_bus_code_written(c->bus, mem, len);
+            g_cxCodeSrc = 0;
+        }
         return;
     }
     for (k = 0; k < len; k += 4)
     {
         if (dmal & 0x10)
-            cx_bus_write(c->bus, 0xE0000000u | ((lc + k) & (CX_L1_SIZE - 1)), cx_bus_read(c->bus, (mem + k) & 0x0FFFFFFF, 4), 4);
+            cx_bus_write(c->bus, 0xE0000000u | ((lc + k) & (CX_L1_SIZE - 1)), cx_bus_read(c->bus, (mem + k) & dmaMask, 4), 4);
         else
-            cx_bus_write(c->bus, (mem + k) & 0x0FFFFFFF, cx_bus_read(c->bus, 0xE0000000u | ((lc + k) & (CX_L1_SIZE - 1)), 4), 4);
+            cx_bus_write(c->bus, (mem + k) & dmaMask, cx_bus_read(c->bus, 0xE0000000u | ((lc + k) & (CX_L1_SIZE - 1)), 4), 4);
     }
 }
 
@@ -388,16 +398,39 @@ static void mtspr(CxGekko *c, u32 i)
         if (v & (1u << 11))
         {
             c->spr[n] &= ~(1u << 11);
-            if (c->bus->codeMap) cx_bus_code_written(c->bus, 0, CX_RAM_SIZE);
+            if (g_cxIcbiLog > 0)
+            {
+                g_cxIcbiLog--;
+                CX_INFO("[icbi] HID0.ICFI at pc %08X lr %08X", c->pc, c->lr);
+            }
+            if (c->bus->codeMap)
+            {
+                g_cxCodeSrc = CX_CODE_SRC_ICFI;
+                cx_bus_code_written(c->bus, 0, CX_RAM_SIZE);
+                g_cxCodeSrc = 0;
+            }
         }
         break;
     case CX_SPR_HID1: c->spr[n] &= 0xF8000000u; break;
-    case CX_SPR_SDR1: if (old != v) cx_gekko_vm_flush(c, 1, 0); break;
+    case CX_SPR_SDR1:
+        if (old != v) cx_gekko_vm_flush(c, 1, 0);
+        if (v && !g_cxMmuUsed)
+        {
+            g_cxMmuUsed = 1;
+            CX_INFO("[gekko] SDR1 = %08X at pc %08X: the game sets up a page table", v, c->pc);
+        }
+        break;
     case CX_SPR_HID2: c->spr[n] = (c->spr[n] & 0xF0FF0000u) | (old & 0x0F000000u); break;
     case CX_SPR_DMAL:
         if (v & 2) locked_cache_dma(c);
         c->spr[n] &= ~2u;
         break;
+    case CX_SPR_WPAR:
+    {
+        const CxMmioBlock *m = &c->bus->mmio[0x3018 >> 10];
+        if (m->write) m->write(m->ctx, 0x0C003018u, 1, 4);
+        break;
+    }
     default:
         if ((n >= CX_SPR_IBAT0U && n < CX_SPR_IBAT0U + 16) && old != v) cx_gekko_update_bats(c);
         else if (g_cxWii && ((n >= CX_SPR_IBAT4U && n < CX_SPR_IBAT4U + 16) || n == CX_SPR_HID4) && old != v)
@@ -1132,8 +1165,12 @@ static void op19(CxGekko *c, u32 i)
     }
     case 50:
         if (privileged(c)) return;
-        c->msr = (c->msr & ~0x87C0FFFFu) | (c->spr[CX_SPR_SRR1] & 0x87C0FFFFu);
-        c->msr &= 0xFFFBFFFFu;
+        {
+            u32 old = c->msr;
+            c->msr = (c->msr & ~0x87C0FFFFu) | (c->spr[CX_SPR_SRR1] & 0x87C0FFFFu);
+            c->msr &= 0xFFFBFFFFu;
+            if (g_cxCore2On && ((old ^ c->msr) & CX_MSR_EE)) cx_core2_ee(c, old);
+        }
         c->npc = c->spr[CX_SPR_SRR0];
 #if !defined(_XBOX)
         {
@@ -1260,7 +1297,11 @@ static void op31(CxGekko *c, u32 i)
     case 83: if (!privileged(c)) c->gpr[d] = c->msr; return;
     case 146:
         if (privileged(c)) return;
-        c->msr = c->gpr[d];
+        {
+            u32 old = c->msr;
+            c->msr = c->gpr[d];
+            if (g_cxCore2On && ((old ^ c->msr) & CX_MSR_EE)) cx_core2_ee(c, old);
+        }
         check_fp_exceptions(c);
         return;
     case 339: case 371: mfspr(c, i); return;
@@ -1284,7 +1325,22 @@ static void op31(CxGekko *c, u32 i)
     case 982:
         {
             u32 phys;
-            if (!cx_gekko_translate(c, ea_x(c, i) & ~31u, 0, 0, &phys) && c->bus->codeMap) cx_bus_code_written(c->bus, phys, 32);
+            if (g_cxIcbiLog > 0 && c->pc < 0x81200000u)
+            {
+                static u32 lastPage = 0xFFFFFFFFu;
+                if ((ea_x(c, i) >> 12) != lastPage)
+                {
+                    lastPage = ea_x(c, i) >> 12;
+                    g_cxIcbiLog--;
+                    CX_INFO("[icbi] %08X at pc %08X lr %08X msr %04X", ea_x(c, i), c->pc, c->lr, c->msr & 0xFFFF);
+                }
+            }
+            if (!cx_gekko_translate(c, ea_x(c, i) & ~31u, 0, 0, &phys) && c->bus->codeMap)
+            {
+                g_cxCodeSrc = CX_CODE_SRC_ICBI;
+                cx_bus_code_written(c->bus, phys, 32);
+                g_cxCodeSrc = 0;
+            }
         }
         return;
     case 1014:
@@ -1293,6 +1349,7 @@ static void op31(CxGekko *c, u32 i)
             cx_gekko_alignment(c, ea_x(c, i));
             return;
         }
+        if (((ea_x(c, i) ^ c->pc) & ~31u) == 0) cx_gekko_ic_keep(c, c->pc);
         zero_line(c, ea_x(c, i));
         return;
 

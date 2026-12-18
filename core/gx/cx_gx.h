@@ -63,6 +63,8 @@ struct CxGxTex
     u32 minFilter;
     float lodBias, minLod, maxLod;
     u32 addr;
+    u32 tmem;
+    u32 inval;
 };
 
 struct CxGxPipe
@@ -114,6 +116,7 @@ struct CxGxCopy
     u32 clearZ;
     u32 colorUpdate, alphaUpdate, zUpdate;
     u32 filter, filtP, filtC, filtN, gamma, clampTB;
+    u32 drop;
 };
 
 enum
@@ -186,6 +189,7 @@ struct CxGxBackend
     void (*copy)(void *user, const CxGxCopy *c);
     void (*drawVs)(void *user, const CxGxPipe *pipe, const CxGxVsDraw *d);
     void (*tmemWrite)(void *user);
+    void (*preload)(void *user, u32 ramAddr, u32 tmemLine);
     float *(*vsBegin)(void *user, const CxGxPipe *pipe, const CxGxVsDraw *d, u16 **idx, u32 *base);
     void (*vsEnd)(void *user, u32 count, u32 indexCount);
     u8 *(*vsFetchBegin)(void *user, const CxGxPipe *pipe, const CxGxVsDraw *d, const CxGxFetch *f, u16 **idx, u32 *base);
@@ -193,6 +197,7 @@ struct CxGxBackend
     void (*dlDraw)(void *user, const CxGxPipe *pipe, const CxGxVsDraw *d, const CxGxDlCached *c);
     u32 (*dlGen)(void *user);
     int (*dlPaused)(void *user);
+    void (*tmemLoaded)(void *user, u32 dst, u32 n, const u8 *bytes, u32 hash);
 };
 
 void cx_gx_vtxjit_init(void *mem, u32 size, void (*flush)(void *addr, u32 len), int check);
@@ -210,6 +215,12 @@ extern int g_cxGxInList;
 extern int g_cxGxDrawTiming;
 extern int g_cxGxWidescreen;
 extern int g_cxGxDropXfb;
+extern volatile u32 g_cxXfbDropped;
+extern int g_cxRtSkip, g_cxRtSkipNow;
+extern u64 g_cxRtSkipped;
+extern u64 g_cxRtStat[4];
+extern volatile u32 g_cxRtViLines;
+void cx_gx_rt_present(void);
 extern volatile u32 g_cxTexWriteGen;
 extern int g_cxGxLdCache;
 extern int g_cxGxQuadsVs;
@@ -231,6 +242,9 @@ extern int g_cxGxVCache;
 extern u64 g_cxGxVCacheHits, g_cxGxVCacheMisses;
 extern int g_cxGxLoadWarm;
 extern int g_cxGxVtxJit2;
+extern void (*g_cxGxVtxLock)(void);
+extern void (*g_cxGxVtxUnlock)(void);
+extern int g_cxGxVtxNoReset;
 extern int g_cxGxVtxDump;
 extern u64 g_cxGxInterpDraws;
 extern int g_cxGxPrefetch;
@@ -241,6 +255,7 @@ u32 cx_gx_ps_source(const CxGxPipe *p, char *out, u32 size);
 extern int g_cxPsDepthOut;
 extern int g_cxPsTevExact;
 extern int g_cxPsNoDepth;
+extern int g_cxPsIndFix;
 extern int g_cxPsDepthViz;
 extern int g_cxPsBatchViz;
 u32 cx_gx_copy_ps_source(u32 format, int intensity, int depth, int filter, int half, char *out, u32 size);
@@ -252,6 +267,14 @@ int cx_gx_dl_capture_end(const float **v, u32 *nv, u32 *stride, u32 *inputs, con
 void cx_gx_dl_capture_chunks(struct CxGxDlCached *c);
 int cx_gx_dl_replay(struct CxSystem *s, u32 cmd, const u8 *data, u32 n, const CxGxDlCached *c);
 void cx_gx_vtx_decode(struct CxSystem *s, const float *dec);
+void cx_gx_ramq_reset(void);
+u8 *cx_gx_ramq_begin(u32 addr, u32 len, u64 frame);
+void cx_gx_ramq_commit(void);
+void cx_gx_ramq_apply(struct CxSystem *s);
+extern volatile int g_cxGxRamQ;
+extern u32 g_cxGxRamQStats[3];
+extern int g_cxGxDecMerge;
+void cx_gx_dec_frame(void);
 u32 cx_gx_vtx_prepare(struct CxSystem *s, u32 vat, u32 matA, u32 matB, const float **dec);
 void cx_gx_vtx_convert(struct CxSystem *s, const u8 *data, u32 n, u32 *dst);
 void cx_gx_tex_decode(const CxGxTex *t, u32 *argb, u32 pitch);
@@ -263,11 +286,20 @@ u64 cx_gx_tex_hash(const CxGxTex *t);
 u64 cx_gx_tex_hash_quick(const CxGxTex *t, u32 lines);
 extern u32 g_cxTexQuickFull;
 extern int g_cxTexQuickFullForce;
+extern u32 g_cxTexQuickFmt;
+extern int g_cxTexQuickFmtForce;
+extern u32 g_cxTexInvalGen;
+int cx_gx_tex_quick_whole(const CxGxTex *t);
 
 enum { CX_TMEM_SIZE = 0x100000 };
 
 void cx_gx_tex_setup(struct CxSystem *s, u32 map, CxGxTex *t);
+void cx_gx_preload(struct CxSystem *s);
+void cx_gx_preload_copy(u32 addr);
+void cx_gx_preload_reset(void);
 u32 cx_gx_tlut_hash(const CxGx *gx, const u8 *tlut);
+void cx_gx_tlut_replica(const u8 *tmem, const u32 *hashes);
+const u32 *cx_gx_tlut_hashes(void);
 void cx_gx_tex_sample(const CxGxTex *t, float u, float v, float lod, u8 *rgba);
 
 extern s64 g_cxGxDrawMax;

@@ -26,6 +26,7 @@
 #endif
 
 int g_cxWiiWidescreen, g_cxWiiLanguage = 1;
+int g_cxWiiE60 = 1;
 
 int cx_wii_nand_host(const char *path, char *out, u32 outSize)
 {
@@ -219,7 +220,7 @@ static void sc_long(ScBuilder *b, const char *name, u32 v)
     sc_add(b, SC_LONG, name, d, 4);
 }
 
-static void make_sysconf(u8 *out)
+static void make_sysconf(u8 *out, int ntsc)
 {
     static ScBuilder b;
     static u8 sadr[0x1008];
@@ -264,7 +265,7 @@ static void make_sysconf(u8 *out)
     sc_byte(&b, SC_BOOL, "IPL.EULA", 1);
     sc_byte(&b, SC_BYTE, "IPL.UPT", 2);
     sc_byte(&b, SC_BYTE, "IPL.PGS", 0);
-    sc_byte(&b, SC_BYTE, "IPL.E60", 1);
+    sc_byte(&b, SC_BYTE, "IPL.E60", g_cxWiiE60 && !ntsc ? 1 : 0);
     sc_byte(&b, SC_BYTE, "IPL.DH", 0);
     sc_long(&b, "IPL.INC", 8);
     sc_long(&b, "IPL.FRC", 0x28);
@@ -285,10 +286,10 @@ static void make_sysconf(u8 *out)
     memcpy(out + 0x4000 - 4, "SCed", 4);
 }
 
-void cx_wii_nand_defaults(void)
+void cx_wii_nand_defaults(int ntsc)
 {
     static u8 sc[0x4000];
-    make_sysconf(sc);
+    make_sysconf(sc, ntsc);
     cx_wii_nand_put("/shared2/sys/SYSCONF", sc, sizeof(sc), 0);
     {
         static u8 buf[0x10000];

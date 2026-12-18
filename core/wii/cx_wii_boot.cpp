@@ -47,12 +47,16 @@ void cx_wii_set_mode(int on)
     g_cxCpuHz = on ? 729000000u : (u32)CX_GEKKO_HZ;
 }
 
-static u32 make_settings(u8 *out, const char *code3)
+static u32 make_settings(u8 *out, char regionLetter, int ntsc)
 {
+    const char *area = "USA", *video = "NTSC", *game = "US", *code = "LU";
+    if (regionLetter == 'J') { area = "JPN"; game = "JP"; code = "LJH"; }
+    else if (regionLetter == 'K') { area = "KOR"; game = "KR"; code = "LKH"; }
+    else if (!ntsc) { area = "EUR"; video = "PAL"; game = "EU"; code = "LEH"; }
     char text[256];
     u32 n, i, key = 0x73B5DBFAu;
-    _snprintf(text, sizeof(text), "AREA=%s\r\nMODEL=RVL-001(%s)\r\nDVD=0\r\nMPCH=0x7FFE\r\nCODE=LU\r\nSERNO=123456789\r\n"
-              "VIDEO=NTSC\r\nGAME=US\r\n", code3, code3);
+    _snprintf(text, sizeof(text), "AREA=%s\r\nMODEL=RVL-001(%s)\r\nDVD=0\r\nMPCH=0x7FFE\r\nCODE=%s\r\nSERNO=123456789\r\n"
+              "VIDEO=%s\r\nGAME=%s\r\n", area, area, code, video, game);
     text[sizeof(text) - 1] = 0;
     n = (u32)strlen(text);
     memset(out, 0, 256);
@@ -85,7 +89,7 @@ int cx_wii_boot(CxSystem *s, CxDisc *disc)
     g_wii.part = cx_wii_open_partition(disc, game);
     if (!g_wii.part || cx_wii_read_header(g_wii.part, &h))
     {
-        CX_ERROR("[wii] the game partition cannot be read (only RVZ images hold it decrypted)");
+        CX_ERROR("[wii] the game partition cannot be read");
         return -1;
     }
     g_wii.disc = disc;
@@ -196,10 +200,10 @@ int cx_wii_boot(CxSystem *s, CxDisc *disc)
     w32(s, 0x3160, 0);
     for (i = 0x3000; i <= 0x3038; i += 4) w32(s, (u32)i, 0);
 
-    make_settings(settings, s->ntsc ? "USA" : "EUR");
+    make_settings(settings, (char)h.id[3], s->ntsc);
     memcpy(cx_ram(s, 0x3800), settings, sizeof(settings));
     cx_wii_nand_put("/title/00000001/00000002/data/setting.txt", settings, sizeof(settings), 0);
-    cx_wii_nand_defaults();
+    cx_wii_nand_defaults(s->ntsc);
 
     s->rtcBase = s->fixedRtc ? s->fixedRtc : (u32)((u64)time(NULL) - 0x386D4380u);
     rtc = s->rtcBase;

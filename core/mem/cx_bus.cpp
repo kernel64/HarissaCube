@@ -8,6 +8,7 @@
 
 #include "../common/cx_log.h"
 #include "../common/cx_mem.h"
+#include "../cpu/cx_gekko.h"
 #if defined(_XBOX)
 #include <ppcintrinsics.h>
 #endif
@@ -17,6 +18,7 @@ u32 g_cxRamMask = CX_RAM_MASK, g_cxRamAlloc = CX_RAM_ALLOC;
 static u8 *s_wiiRam;
 
 u8 *g_cxWindow;
+u8 *g_cxWindow2;
 u32 g_cxWindowPageKb;
 u32 g_cxWindowSize;
 static int s_windowWanted;
@@ -59,13 +61,14 @@ int cx_bus_init(CxBus *b)
         u32 kb, size = CX_WIN_FULL;
         u8 *w = cx_window_reserve(size, &kb);
         if (!w) w = cx_window_reserve(size = CX_WIN_SIZE, &kb);
-        if (w && !cx_window_commit(w, CX_RAM_ALLOC + 0x10000) && !cx_window_commit(w + CX_WIN_L1, 0x10000))
+        u32 l1 = g_cxFmFold ? (u32)CX_WIN_L1_FOLD : (u32)CX_WIN_L1;
+        if (w && !cx_window_commit(w, CX_RAM_ALLOC + 0x20000) && !cx_window_commit(w + l1, 0x10000))
         {
             g_cxWindow = w;
             g_cxWindowPageKb = kb;
             g_cxWindowSize = size;
             b->ram = w;
-            b->l1 = w + CX_WIN_L1;
+            b->l1 = w + l1;
             return 0;
         }
         if (w) cx_window_free(w, size);
@@ -227,10 +230,29 @@ void cx_bus_host_flush(CxBus *b, u32 phys, u32 len)
 #endif
 }
 
+u8 *g_cxBusMirror;
+u8 *g_cxBusMirrorBase;
+CxBus *g_cxBusMirrorOf;
+
+u32 g_cxCodeSrc;
+
 void cx_bus_code_written(CxBus *b, u32 phys, u32 len)
 {
     u32 line, last;
     if (g_cxGpuFlush) cx_bus_host_flush(b, phys, len);
+    if (g_cxBusMirror && b == g_cxBusMirrorOf && b->ram != g_cxBusMirror)
+    {
+        u32 a = phys & CX_RAM_MASK;
+        if (len && a + len <= CX_RAM_ALLOC)
+        {
+            u32 p = a >> 12, lastP = (a + len - 1) >> 12;
+            memcpy(g_cxBusMirror + a, b->ram + a, len);
+            if (g_cxBusMirrorBase) memcpy(g_cxBusMirrorBase + a, b->ram + a, len);
+            if (lastP >= CX_CARD_PAGES) lastP = CX_CARD_PAGES - 1;
+            for (; p <= lastP; p++) *(volatile u16 *)(g_cxBusMirror + CX_CARD_OFF + 2 * p) = 0;
+        }
+    }
+    else cx_bus_mark(b, phys, len);
     if (!b->codeMap || !len) return;
     phys &= g_cxRamMask;
     if (len > g_cxRamAlloc - phys) len = g_cxRamAlloc - phys;

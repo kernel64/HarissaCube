@@ -8,7 +8,7 @@
 
 #include "xb_config.h"
 
-#define UI_MENU_MAX 16
+#define UI_MENU_MAX 17
 
 struct UiMenu
 {

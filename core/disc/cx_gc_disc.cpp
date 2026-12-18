@@ -64,6 +64,29 @@ void cx_gc_fst_free(CxGcFst *fst)
     memset(fst, 0, sizeof(*fst));
 }
 
+int cx_gc_files_cut(CxDisc *d, u64 *have, u64 *need)
+{
+    CxGcHeader h;
+    CxGcFst fst;
+    u64 size = cx_disc_size(d), end;
+    u32 i;
+    if (cx_disc_is_wii(d) || cx_gc_read_header(d, &h)) return 0;
+    end = (u64)h.fstOffset + h.fstSize;
+    if (end <= size && !cx_gc_fst_load(d, &h, &fst))
+    {
+        for (i = 1; i < fst.count; i++)
+        {
+            CxGcFile f;
+            if (cx_gc_fst_entry(&fst, i, NULL, &f) || f.isDir || !f.size) continue;
+            if ((u64)f.offset + f.size > end) end = (u64)f.offset + f.size;
+        }
+        cx_gc_fst_free(&fst);
+    }
+    if (have) *have = size;
+    if (need) *need = end;
+    return end > size;
+}
+
 int cx_gc_fst_entry(const CxGcFst *fst, u32 i, const char **name, CxGcFile *out)
 {
     const u8 *e;

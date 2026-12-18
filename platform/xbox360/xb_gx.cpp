@@ -23,7 +23,7 @@ void CachePath(char *path, size_t n, const char *name);
 #define EDRAM_EFB_ZCOLOR 1248
 #define EDRAM_CONVERT 1512
 #define XFB_SLOTS 8
-#define COPY_SLOTS 48
+#define COPY_SLOTS 128
 #define MAX_TEXTURES 2500
 #define GARBAGE_BYTES (16u << 20)
 #define CHUNK_VERTICES 2997
@@ -52,7 +52,12 @@ struct TexEntry
     u32 checked;
     u32 used;
     u32 gen;
+    u32 inval;
+    CxGxTex src;
+    int tiled;
 };
+
+enum { LIVE_MAX = 16, RB_W = 1024, RB_H = 512 };
 
 struct CopySlot
 {
@@ -66,12 +71,23 @@ struct CopySlot
     int valid;
 };
 
+enum { PRE_SLOTS = 8 };
+struct PreSlot
+{
+    IDirect3DTexture9 *tex;
+    u32 texW, texH;
+    u32 line;
+    u32 stamp;
+};
+
 struct XfbSlot
 {
     IDirect3DTexture9 *tex;
     u32 addr, x, y, w, h;
+    u32 stride;
     u32 made;
     int valid;
+    float yScale;
 };
 
 struct PresentVtx
@@ -86,6 +102,8 @@ struct XbGx
     IDirect3DDevice9 *dev;
     IDirect3DSurface9 *backBuffer, *efbColor, *efbDepth, *efbZColor, *convert;
     IDirect3DTexture9 *copySrc;
+    IDirect3DTexture9 *copySrcZ;
+    D3DTexture *copySrcZA;
     IDirect3DVertexShader9 *vsQuad;
     std::map<u32, IDirect3DPixelShader9 *> copyShaders;
     DWORD rsWrite1;
@@ -98,6 +116,14 @@ struct XbGx
     std::map<int, IDirect3DPixelShader9 *> psDisplay;
     IDirect3DTexture9 *dummy;
     IDirect3DTexture9 *shotTex;
+    IDirect3DTexture9 *rbTex[2];
+    DWORD rbFence[2];
+    struct RbEntry { u32 addr, px, py, w, h, format; u64 frame; } rbE[2][LIVE_MAX];
+    u32 rbN[2], rbCur;
+    u32 live[LIVE_MAX], liveN;
+    u32 *rbUntiled;
+    u32 rbStats[4];
+    struct RbLast { u32 addr, len; u8 *data; } rbLast[LIVE_MAX];
     u32 xfbCopies;
     u32 lowMemPasses, garbageNow;
     u32 garbageBytes;
@@ -116,6 +142,8 @@ struct XbGx
     std::vector<IDirect3DTexture9 *> garbage;
     std::vector<u32> decodeBuf;
     CopySlot copies[COPY_SLOTS];
+    PreSlot pre[PRE_SLOTS];
+    u32 preStamp;
     u32 copyGen;
     struct Bound
     {
@@ -219,6 +247,7 @@ static void slow_check(u64 t0, const char *what, u32 a, u32 b)
 int g_gxCpuTransform;
 int g_gxTexQuick = 64;
 int g_gxNoPix;
+int g_gxZResolve = 1;
 int g_gxZBlendOld;
 int g_gxLogicBlend = 1;
 int g_gxTexLowMb = 48;
@@ -233,6 +262,9 @@ int g_gxNoBreak;
 int g_gxBatchMax, g_gxBatchSkip;
 int g_gxLogBatch;
 int g_gxCopyWhite, g_gxCopyNoClear;
+int g_gxXfbStride = 1;
+int g_gxCopyPart = 1;
+int g_gxViCrop = 1;
 static u32 s_frameBatch;
 int g_gxPsDiff = 1;
 int g_gxVsDiff = 1;
@@ -637,14 +669,15 @@ static void retire(XbGx *x, IDirect3DTexture9 *t)
     if (SUCCEEDED(t->GetLevelDesc(0, &d))) x->garbageBytes += d.Width * d.Height * 4;
 }
 
-static IDirect3DTexture9 *upload(XbGx *x, const CxGxTex *t)
+static IDirect3DTexture9 *upload(XbGx *x, const CxGxTex *t, int tiled = 0)
 {
     IDirect3DTexture9 *tex = NULL;
     D3DLOCKED_RECT lr;
-    u32 y, w = t->width, h = t->height, levels = cx_gx_tex_levels(t), n;
+    u32 y, w = t->width, h = t->height, levels = tiled ? 1 : cx_gx_tex_levels(t), n;
     u64 d0 = now();
     if (x->decodeBuf.size() < w * h) x->decodeBuf.resize(w * h);
-    if (FAILED(x->dev->CreateTexture(w, h, levels, 0, D3DFMT_LIN_A8R8G8B8, D3DPOOL_DEFAULT, &tex, NULL)) || !tex) return NULL;
+    if (FAILED(x->dev->CreateTexture(w, h, levels, 0, tiled ? D3DFMT_A8R8G8B8 : D3DFMT_LIN_A8R8G8B8, D3DPOOL_DEFAULT, &tex, NULL)) || !tex)
+        return NULL;
     for (n = 0; n < levels; n++)
     {
         CxGxTex l;
@@ -652,7 +685,9 @@ static IDirect3DTexture9 *upload(XbGx *x, const CxGxTex *t)
         cx_gx_tex_decode(&l, &x->decodeBuf[0], l.width);
         if (SUCCEEDED(tex->LockRect(n, &lr, NULL, 0)))
         {
-            for (y = 0; y < l.height; y++) memcpy((u8 *)lr.pBits + y * lr.Pitch, &x->decodeBuf[y * l.width], l.width * 4);
+            if (tiled) XGTileSurface(lr.pBits, l.width, l.height, NULL, &x->decodeBuf[0], l.width * 4, NULL, 4);
+            else
+                for (y = 0; y < l.height; y++) memcpy((u8 *)lr.pBits + y * lr.Pitch, &x->decodeBuf[y * l.width], l.width * 4);
             tex->UnlockRect(n);
         }
     }
@@ -666,12 +701,62 @@ static u64 tex_key(XbGx *x, const CxGxTex *t)
     u64 k = ((u64)t->addr << 32) ^ ((u64)t->format << 24) ^ ((u64)t->width << 12) ^ t->height ^ ((u64)cx_gx_tex_levels(t) << 56);
     if (t->format >= 8 && t->format <= 10)
         k ^= (((u64)(uintptr_t)t->tlut + ((u64)cx_gx_tlut_hash(x->sys->gx, t->tlut) << 20)) * 0x9E3779B97F4A7C15ull) ^ ((u64)t->tlutFormat << 60);
+    if (t->tmem) k ^= (u64)t->tmem * 0xC2B2AE3D27D4EB4Full;
     return k;
+}
+
+static void tex_refresh(XbGx *x, TexEntry *e, const CxGxTex *t)
+{
+    int changed, force = e->gen != g_cxTexWriteGen;
+    u64 h = 0, q = 0;
+    e->checked = x->frame;
+    e->inval = t->inval;
+    e->gen = g_cxTexWriteGen;
+    if (g_gxTexQuick)
+    {
+        q = cx_gx_tex_hash_quick(t, g_gxTexQuick);
+        changed = q != e->quick;
+        if (!changed && (!((x->frame + (t->addr >> 5)) & 15) || force))
+        {
+            h = cx_gx_tex_hash(t);
+            changed = h != e->hash;
+        }
+    }
+    else
+    {
+        h = cx_gx_tex_hash(t);
+        changed = h != e->hash;
+    }
+    if (changed)
+    {
+        u64 tu = now();
+        IDirect3DTexture9 *n = upload(x, t, e->tiled);
+        slow_check(tu, "texture update", t->width, t->height);
+        if (n)
+        {
+            retire(x, e->tex);
+            e->tex = n;
+        }
+        e->hash = h ? h : cx_gx_tex_hash(t);
+        e->quick = g_gxTexQuick ? (q ? q : cx_gx_tex_hash_quick(t, g_gxTexQuick)) : 0;
+    }
 }
 
 static IDirect3DTexture9 *get_texture(XbGx *x, const CxGxTex *t, float *map)
 {
     u32 i, best = COPY_SLOTS;
+    if (t->tmem)
+        for (i = 0; i < PRE_SLOTS; i++)
+        {
+            PreSlot *ps = &x->pre[i];
+            if (ps->line != t->tmem || !ps->tex) continue;
+            ps->stamp = ++x->preStamp;
+            map[0] = 1.0f / (float)ps->texW;
+            map[1] = 1.0f / (float)ps->texH;
+            map[2] = map[3] = 0.0f;
+            x->stats.efbCopyHits++;
+            return ps->tex;
+        }
     for (i = 0; i < COPY_SLOTS; i++)
     {
         const CopySlot *c = &x->copies[i];
@@ -710,41 +795,7 @@ static IDirect3DTexture9 *get_texture(XbGx *x, const CxGxTex *t, float *map)
         {
             TexEntry *e = &it->second;
             e->used = x->frame;
-            if (e->checked != x->frame)
-            {
-                int changed, force = e->gen != g_cxTexWriteGen;
-                u64 h = 0, q = 0;
-                e->checked = x->frame;
-                e->gen = g_cxTexWriteGen;
-                if (g_gxTexQuick)
-                {
-                    q = cx_gx_tex_hash_quick(t, g_gxTexQuick);
-                    changed = q != e->quick;
-                    if (!changed && (!((x->frame + (t->addr >> 5)) & 15) || force))
-                    {
-                        h = cx_gx_tex_hash(t);
-                        changed = h != e->hash;
-                    }
-                }
-                else
-                {
-                    h = cx_gx_tex_hash(t);
-                    changed = h != e->hash;
-                }
-                if (changed)
-                {
-                    u64 tu = now();
-                    IDirect3DTexture9 *n = upload(x, t);
-                    slow_check(tu, "texture update", t->width, t->height);
-                    if (n)
-                    {
-                        retire(x, e->tex);
-                        e->tex = n;
-                    }
-                    e->hash = h ? h : cx_gx_tex_hash(t);
-                    e->quick = g_gxTexQuick ? (q ? q : cx_gx_tex_hash_quick(t, g_gxTexQuick)) : 0;
-                }
-            }
+            if (e->checked != x->frame || e->inval != t->inval) tex_refresh(x, e, t);
             return e->tex;
         }
         {
@@ -757,6 +808,9 @@ static IDirect3DTexture9 *get_texture(XbGx *x, const CxGxTex *t, float *map)
             e.quick = g_gxTexQuick ? cx_gx_tex_hash_quick(t, g_gxTexQuick) : 0;
             e.checked = e.used = x->frame;
             e.gen = g_cxTexWriteGen;
+            e.inval = t->inval;
+            e.src = *t;
+            e.tiled = 0;
             x->textures[key] = e;
             return e.tex;
         }
@@ -766,8 +820,15 @@ static IDirect3DTexture9 *get_texture(XbGx *x, const CxGxTex *t, float *map)
 static void bind_maps(XbGx *x, const CxGxPipe *p, float (*c)[4])
 {
     static const DWORD wrap[4] = { D3DTADDRESS_CLAMP, D3DTADDRESS_WRAP, D3DTADDRESS_MIRROR, D3DTADDRESS_WRAP };
-    u32 m;
+    u32 m, indMaps = 0, nInd = (p->genMode >> 16) & 7, nStages = ((p->genMode >> 10) & 15) + 1;
     u64 t0 = now();
+    if (nInd > 4) nInd = 4;
+    for (m = 0; m < nInd; m++) indMaps |= 1u << ((p->indRef >> (6 * m)) & 7);
+    for (m = 0; m < nStages && nInd; m++)
+    {
+        u32 order = p->tref[m / 2] >> (12 * (m & 1));
+        if (p->tevInd[m] && ((order >> 6) & 1)) indMaps |= 1u << (order & 7);
+    }
     for (m = 0; m < 8; m++)
     {
         const CxGxTex *t = &p->tex[m];
@@ -781,7 +842,7 @@ static void bind_maps(XbGx *x, const CxGxPipe *p, float (*c)[4])
         {
             XbGx::Bound *b = &x->bound[m];
             u64 key = tex_key(x, t);
-            u32 tf = (u32)s_view.texFilter;
+            u32 tf = (indMaps & (1u << m)) ? 0 : (u32)s_view.texFilter;
             u32 magLin = tf == 1 ? 0 : tf == 2 ? 1 : (t->linear ? 1 : 0), minLin = tf == 1 ? 0 : tf == 2 ? 1 : (t->minFilter >= 4 ? 1 : 0);
             u32 mip = cx_gx_tex_levels(t) > 1 ? (t->minFilter & 3) : 0, minLevel = (u32)t->minLod;
             s32 bias = (s32)(t->lodBias * 32.0f);
@@ -1091,6 +1152,7 @@ static void draw_now(XbGx *x, const CxGxPipe *p, const CxGxVertex *v, u32 count)
     u32 i;
     u64 t0 = now();
     flush_vs(x);
+    if (g_gxNoCall >= 2) return;
     bind_efb(x);
     if (setup_pixels(x, p) && (set_vs(x, cpu_vs(x, x->curPs), x->decl), 1))
     for (i = 0; i < count; i += CHUNK_VERTICES)
@@ -1176,7 +1238,7 @@ static IDirect3DVertexDeclaration9 *get_decl(XbGx *x, u32 inputs)
     return d;
 }
 
-static void draw_indexed(XbGx *x, u32 n, u32 ni, const u16 *idx, const void *v, u32 stride)
+static void draw_indexed_one(XbGx *x, u32 n, u32 ni, const u16 *idx, const void *v, u32 stride)
 {
     if (g_gxNoCall) return;
     x->stats.callBytes += n * stride + ni * 2;
@@ -1206,6 +1268,41 @@ static void draw_indexed(XbGx *x, u32 n, u32 ni, const u16 *idx, const void *v, 
         return;
     }
     x->dev->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST, 0, n, ni / 3, idx, D3DFMT_INDEX16, v, stride);
+}
+
+static u16 s_upIdx[VS_BATCH_INDICES];
+
+static void draw_indexed(XbGx *x, u32 n, u32 ni, const u16 *idx, const void *v, u32 stride)
+{
+    u32 at = 0, i;
+    if (n <= VS_BATCH_VERTICES && ni <= VS_BATCH_INDICES)
+    {
+        draw_indexed_one(x, n, ni, idx, v, stride);
+        return;
+    }
+    x->stats.upSplits++;
+    while (at + 3 <= ni)
+    {
+        u32 cnt = ni - at < VS_BATCH_INDICES ? ni - at : VS_BATCH_INDICES, lo, hi;
+        cnt -= cnt % 3;
+        for (;;)
+        {
+            lo = 0xFFFF; hi = 0;
+            for (i = 0; i < cnt; i++)
+            {
+                u32 k = idx[at + i];
+                if (k < lo) lo = k;
+                if (k > hi) hi = k;
+            }
+            if (cnt <= 3 || hi - lo < VS_BATCH_VERTICES) break;
+            cnt = (cnt / 2) - (cnt / 2) % 3;
+            if (cnt < 3) cnt = 3;
+        }
+        if (hi >= n) { at += cnt; continue; }
+        for (i = 0; i < cnt; i++) s_upIdx[i] = (u16)(idx[at + i] - lo);
+        draw_indexed_one(x, hi - lo + 1, cnt, s_upIdx, (const u8 *)v + lo * stride, stride);
+        at += cnt;
+    }
 }
 
 static void ring_wait(IDirect3DDevice9 *dev, DWORD *fences, u32 segSize, u32 from, u32 to)
@@ -1429,6 +1526,14 @@ static void flush_vs(XbGx *x)
     u64 t0;
     if (!x->vsN) return;
     t0 = now();
+    if (g_gxNoCall >= 2)
+    {
+        x->stats.drawCalls++;
+        x->fetchBatch = 0;
+        x->palN = 0;
+        x->vsN = x->vsNI = 0;
+        return;
+    }
     bind_efb(x);
     if (x->vsShader && x->vsDecl)
     {
@@ -1475,6 +1580,7 @@ static void flush_vs(XbGx *x)
 
 static void vs_put(XbGx *x, u32 start, const float *c, u32 n)
 {
+    if (g_gxNoCall >= 2) return;
     x->dev->SetVertexShaderConstantF(start, c, n);
 }
 
@@ -1688,6 +1794,7 @@ static void xg_draw_vs(void *user, const CxGxPipe *p, const CxGxVsDraw *d)
     }
     if (d->count > VS_BATCH_VERTICES || d->indexCount > VS_BATCH_INDICES)
     {
+        if (g_gxNoCall >= 2) return;
         IDirect3DVertexShader9 *vs = get_vs(x, d->key);
         IDirect3DVertexDeclaration9 *decl = get_decl(x, d->key->inputs);
         bind_efb(x);
@@ -1959,6 +2066,7 @@ static void xg_dl_draw(void *user, const CxGxPipe *p, const CxGxVsDraw *d, const
         upload_consts(x, d);
         x->stats.tConsts += dnow() - tc;
     }
+    if (g_gxNoCall >= 2) return;
     vs = get_vs(x, d->key);
     decl = get_decl(x, d->key->inputs);
     bind_efb(x);
@@ -2018,17 +2126,58 @@ static void resolve_efb(XbGx *x, IDirect3DTexture9 *tex)
 
 static IDirect3DPixelShader9 *copy_shader(XbGx *x, const CxGxCopy *c)
 {
-    u32 key = c->format | (c->intensity << 8) | (c->depth << 9) | ((c->filter ? 1u : 0u) << 10) | ((c->half ? 1u : 0u) << 11);
+    u32 dz = c->depth ? (x->copySrcZA ? 2u : 1u) : 0u;
+    u32 key = c->format | (c->intensity << 8) | ((dz & 1) << 9) | ((c->filter ? 1u : 0u) << 10) | ((c->half ? 1u : 0u) << 11) | ((dz >> 1) << 12);
     std::map<u32, IDirect3DPixelShader9 *>::iterator it = x->copyShaders.find(key);
     IDirect3DPixelShader9 *ps = NULL;
     if (it != x->copyShaders.end()) return it->second;
-    if (cx_gx_copy_ps_source(c->format, (int)c->intensity, (int)c->depth, (int)(c->filter != 0), (int)(c->half != 0), x->src, sizeof(x->src))) ps = compile_ps(x->dev, x->src);
+    if (cx_gx_copy_ps_source(c->format, (int)c->intensity, (int)dz, (int)(c->filter != 0), (int)(c->half != 0), x->src, sizeof(x->src))) ps = compile_ps(x->dev, x->src);
     x->copyShaders[key] = ps;
     return ps;
 }
 
+static TexEntry *copy_parent(XbGx *x, const CxGxCopy *c, D3DPOINT *at)
+{
+    u32 tw = c->half ? c->w / 2 : c->w, th = c->half ? c->h / 2 : c->h;
+    u32 bw = c->format <= 2 ? 8 : 4, bh = c->format == 0 ? 8 : 4, bb = c->format == 6 ? 64 : 32;
+    std::map<u64, TexEntry>::iterator it;
+    if (!g_gxCopyPart || c->format > 6 || !tw || !th || (tw & 31) || (th & 31)) return NULL;
+    if (c->stride <= tw / bw * bb) return NULL;
+    for (it = x->textures.begin(); it != x->textures.end(); ++it)
+    {
+        TexEntry *e = &it->second;
+        const CxGxTex *t = &e->src;
+        u32 row, off, px, py;
+        if (!e->tex || t->format != c->format || t->tmem || c->dest <= t->addr || x->frame - e->used > 2) continue;
+        if ((t->width & 31) || (t->height & 31)) continue;
+        row = t->width / bw * bb;
+        off = c->dest - t->addr;
+        if (row != c->stride || off >= row * (t->height / bh) || off % bb) continue;
+        px = off % row / bb * bw;
+        py = off / row * bh;
+        if ((px & 31) || (py & 31) || px + tw > t->width || py + th > t->height || cx_gx_tex_levels(t) != 1) continue;
+        if (e->checked != x->frame) tex_refresh(x, e, t);
+        if (!e->tiled)
+        {
+            IDirect3DTexture9 *n = upload(x, t, 1);
+            if (!n) return NULL;
+            retire(x, e->tex);
+            e->tex = n;
+            e->tiled = 1;
+            CX_INFO("[xgx] texture %08X %ux%u f%u takes EFB copies into its parts (%ux%u at %u,%u)", t->addr, t->width, t->height, t->format,
+                    tw, th, px, py);
+        }
+        at->x = (LONG)px;
+        at->y = (LONG)py;
+        return e;
+    }
+    return NULL;
+}
+
 static void convert_copy(XbGx *x, CopySlot *s, const CxGxCopy *c)
 {
+    D3DPOINT at;
+    TexEntry *parent = copy_parent(x, c, &at);
     u32 tw = c->half ? c->w / 2 : c->w, th = c->half ? c->h / 2 : c->h, aw, ah;
     IDirect3DPixelShader9 *ps = copy_shader(x, c);
     D3DVIEWPORT9 vp;
@@ -2049,7 +2198,9 @@ static void convert_copy(XbGx *x, CopySlot *s, const CxGxCopy *c)
     if (!s->tex || !ps || !x->copySrc) return;
     s->texW = aw;
     s->texH = ah;
-    x->dev->Resolve(c->depth ? D3DRESOLVE_RENDERTARGET1 : D3DRESOLVE_RENDERTARGET0, NULL, x->copySrc, NULL, 0, 0, NULL, 0.0f, 0, NULL);
+    if (c->depth) x->stats.efbCopyDepth++;
+    if (c->depth && x->copySrcZA) x->dev->Resolve(D3DRESOLVE_DEPTHSTENCIL, NULL, x->copySrcZ, NULL, 0, 0, NULL, 0.0f, 0, NULL);
+    else x->dev->Resolve(c->depth ? D3DRESOLVE_RENDERTARGET1 : D3DRESOLVE_RENDERTARGET0, NULL, x->copySrc, NULL, 0, 0, NULL, 0.0f, 0, NULL);
     x->dev->SetRenderTarget(0, x->convert);
     x->dev->SetRenderTarget(1, NULL);
     x->dev->SetDepthStencilSurface(NULL);
@@ -2081,7 +2232,7 @@ static void convert_copy(XbGx *x, CopySlot *s, const CxGxCopy *c)
         x->dev->SetPixelShaderConstantF(0, f, 2);
         x->psShadowOk = 0;
     }
-    x->dev->SetTexture(0, x->copySrc);
+    x->dev->SetTexture(0, c->depth && x->copySrcZA ? (IDirect3DTexture9 *)x->copySrcZA : x->copySrc);
     x->dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
     x->dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
     x->dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
@@ -2097,6 +2248,11 @@ static void convert_copy(XbGx *x, CopySlot *s, const CxGxCopy *c)
     r.x2 = (LONG)aw;
     r.y2 = (LONG)ah;
     x->dev->Resolve(D3DRESOLVE_RENDERTARGET0, &r, s->tex, NULL, 0, 0, NULL, 0.0f, 0, NULL);
+    if (parent)
+    {
+        x->dev->Resolve(D3DRESOLVE_RENDERTARGET0, &r, parent->tex, &at, 0, 0, NULL, 0.0f, 0, NULL);
+        x->stats.efbCopyParts++;
+    }
     x->curPs = NULL;
     bind_efb(x);
 }
@@ -2219,6 +2375,183 @@ static void encode_copy(u8 *dst, const u32 *src, u32 pitch, u32 w, u32 h, u32 fo
         }
 }
 
+u32 g_gxCopyLive;
+
+static void encode_copy(u8 *dst, const u32 *src, u32 pitch, u32 w, u32 h, u32 format);
+static IDirect3DPixelShader9 *copy_shader(XbGx *x, const CxGxCopy *c);
+
+static u32 copy_bytes(u32 tw, u32 th, u32 format)
+{
+    u32 bw, bh, bytes;
+    switch (format)
+    {
+    case 0: bw = 8; bh = 8; bytes = 32; break;
+    case 1: case 2: case 7: case 8: case 9: case 10: bw = 8; bh = 4; bytes = 32; break;
+    case 6: bw = 4; bh = 4; bytes = 64; break;
+    default: bw = 4; bh = 4; bytes = 32; break;
+    }
+    return ((tw + bw - 1) / bw) * ((th + bh - 1) / bh) * bytes;
+}
+
+static void live_readback(XbGx *x)
+{
+    u32 prev = x->rbCur ^ 1, i, n;
+    if (x->rbN[prev] && x->rbTex[prev])
+    {
+        D3DLOCKED_RECT lr;
+        x->dev->BlockOnFence(x->rbFence[prev]);
+        if (SUCCEEDED(x->rbTex[prev]->LockRect(0, &lr, NULL, D3DLOCK_READONLY)))
+        {
+            u32 k, hmax = 0;
+            for (i = 0; i < x->rbN[prev]; i++)
+                if (x->rbE[prev][i].py + x->rbE[prev][i].h > hmax) hmax = x->rbE[prev][i].py + x->rbE[prev][i].h;
+            hmax = (hmax + 31) & ~31u;
+            for (k = 0; k < hmax * RB_W * 4 && k < RB_W * RB_H * 4; k += 128) __dcbf(k, lr.pBits);
+            for (i = 0; i < x->rbN[prev]; i++)
+            {
+                const XbGx::RbEntry *e = &x->rbE[prev][i];
+                u32 w32 = (e->w + 31) & ~31u, h32 = (e->h + 31) & ~31u, len = copy_bytes(e->w, e->h, e->format);
+                RECT r;
+                POINT p;
+                u8 *dst;
+                r.left = (LONG)e->px;
+                r.top = (LONG)e->py;
+                r.right = (LONG)(e->px + w32);
+                r.bottom = (LONG)(e->py + h32);
+                p.x = p.y = 0;
+                XGUntileSurface(x->rbUntiled, w32 * 4, &p, lr.pBits, RB_W, RB_H, &r, 4);
+                dst = cx_gx_ramq_begin(e->addr, len, e->frame);
+                if (!dst) continue;
+                encode_copy(dst, x->rbUntiled, w32, e->w, e->h, e->format);
+                {
+                    u32 j, freeJ = LIVE_MAX;
+                    for (j = 0; j < LIVE_MAX && !(x->rbLast[j].data && x->rbLast[j].addr == e->addr); j++)
+                        if (!x->rbLast[j].data && freeJ == LIVE_MAX) freeJ = j;
+                    if (j == LIVE_MAX && freeJ < LIVE_MAX)
+                    {
+                        j = freeJ;
+                        x->rbLast[j].data = (u8 *)malloc(128 * 1024);
+                        x->rbLast[j].addr = e->addr;
+                        x->rbLast[j].len = 0;
+                    }
+                    if (j < LIVE_MAX && x->rbLast[j].data)
+                    {
+                        if (x->rbLast[j].len == len && !memcmp(x->rbLast[j].data, dst, len) && x->rbStats[2] % 8)
+                        {
+                            x->rbStats[3]++;
+                            continue;
+                        }
+                        memcpy(x->rbLast[j].data, dst, len);
+                        x->rbLast[j].len = len;
+                    }
+                }
+                cx_gx_ramq_commit();
+                x->rbStats[0]++;
+            }
+            x->rbTex[prev]->UnlockRect(0);
+        }
+        x->rbN[prev] = 0;
+    }
+    if (!x->liveN) return;
+    if (!x->rbUntiled) x->rbUntiled = (u32 *)malloc(512 * 512 * 4);
+    for (i = 0; i < 2; i++)
+        if (!x->rbTex[i] && FAILED(x->dev->CreateTexture(RB_W, RB_H, 1, D3DUSAGE_CPU_CACHED_MEMORY, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
+                                                         &x->rbTex[i], NULL)))
+            x->rbTex[i] = NULL;
+    if (!x->rbTex[x->rbCur] || !x->rbUntiled)
+    {
+        x->liveN = 0;
+        return;
+    }
+    {
+        CxGxCopy id;
+        IDirect3DPixelShader9 *ps;
+        u32 sx = 0, sy = 0, rowH = 0;
+        memset(&id, 0, sizeof(id));
+        id.format = 6;
+        ps = copy_shader(x, &id);
+        n = 0;
+        for (i = 0; i < x->liveN && ps; i++)
+        {
+            CopySlot *s = &x->copies[x->live[i]];
+            u32 tw = s->half ? s->w / 2 : s->w, th = s->half ? s->h / 2 : s->h, w32, h32;
+            D3DVIEWPORT9 vp;
+            D3DRECT r;
+            D3DPOINT dp;
+            PresentVtx q[4];
+            float u1, v1;
+            if (!s->valid || !s->tex || !tw || !th) continue;
+            w32 = (tw + 31) & ~31u;
+            h32 = (th + 31) & ~31u;
+            if (w32 > 512 || h32 > 512 || copy_bytes(tw, th, s->format) > 128 * 1024) { x->rbStats[1]++; continue; }
+            if (sx + w32 > RB_W) { sx = 0; sy += rowH; rowH = 0; }
+            if (sy + h32 > RB_H) { x->rbStats[1]++; continue; }
+            x->dev->SetRenderTarget(0, x->convert);
+            x->dev->SetRenderTarget(1, NULL);
+            x->dev->SetDepthStencilSurface(NULL);
+            x->efbBound = 0;
+            vp.X = vp.Y = 0;
+            vp.Width = tw;
+            vp.Height = th;
+            vp.MinZ = 0.0f;
+            vp.MaxZ = 1.0f;
+            x->dev->SetViewport(&vp);
+            x->dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+            x->dev->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+            x->dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+            x->dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+            x->dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+            set_vs(x, x->vsQuad, x->declPresent);
+            x->dev->SetPixelShader(ps);
+            x->dev->SetTexture(0, s->tex);
+            x->dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+            x->dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+            x->dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+            x->dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+            x->dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+            u1 = (float)tw / (float)s->texW;
+            v1 = (float)th / (float)s->texH;
+            q[0].x = -1.0f, q[0].y = 1.0f, q[0].u = 0.0f, q[0].v = 0.0f;
+            q[1].x = 1.0f, q[1].y = 1.0f, q[1].u = u1, q[1].v = 0.0f;
+            q[2].x = -1.0f, q[2].y = -1.0f, q[2].u = 0.0f, q[2].v = v1;
+            q[3].x = 1.0f, q[3].y = -1.0f, q[3].u = u1, q[3].v = v1;
+            x->dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(PresentVtx));
+            x->dev->SetTexture(0, x->dummy);
+            r.x1 = r.y1 = 0;
+            r.x2 = (LONG)w32;
+            r.y2 = (LONG)h32;
+            dp.x = (LONG)sx;
+            dp.y = (LONG)sy;
+            x->dev->Resolve(D3DRESOLVE_RENDERTARGET0, &r, x->rbTex[x->rbCur], &dp, 0, 0, NULL, 0.0f, 0, NULL);
+            {
+                XbGx::RbEntry *e = &x->rbE[x->rbCur][n++];
+                e->addr = s->addr;
+                e->px = sx;
+                e->py = sy;
+                e->w = tw;
+                e->h = th;
+                e->format = s->format;
+                e->frame = s->usedVi;
+            }
+            sx += w32;
+            if (h32 > rowH) rowH = h32;
+        }
+        x->rbN[x->rbCur] = n;
+        if (n)
+        {
+            x->rbFence[x->rbCur] = x->dev->InsertFence();
+            if (x->rbStats[2]++ % 120 == 0)
+                CX_INFO("[xgx] copies to RAM: %u frames, %u copies sent (%u unchanged, %u this frame), %u without room; applied %u, dropped %u full, %u late",
+                        x->rbStats[2], x->rbStats[0], x->rbStats[3], n, x->rbStats[1], g_cxGxRamQStats[0], g_cxGxRamQStats[1], g_cxGxRamQStats[2]);
+        }
+        x->curPs = NULL;
+        invalidate_states(x);
+        bind_efb(x);
+    }
+    x->liveN = 0;
+    x->rbCur ^= 1;
+}
+
 int g_gxCopyRam = 1;
 void xb_gx_copies_to_ram(XbGx *x)
 {
@@ -2324,6 +2657,61 @@ static void xg_tmem_write(void *user)
     flush_vs(x);
 }
 
+static void xg_preload(void *user, u32 ramAddr, u32 line)
+{
+    XbGx *x = (XbGx *)user;
+    u32 i, best = COPY_SLOTS;
+    PreSlot *ps = NULL;
+    if (x->vsN) x->stats.breaks[8]++;
+    flush(x);
+    flush_vs(x);
+    for (i = 0; i < PRE_SLOTS; i++)
+        if (x->pre[i].line == line + 1) ps = &x->pre[i];
+    if (ramAddr != 0xFFFFFFFFu)
+        for (i = 0; i < COPY_SLOTS; i++)
+        {
+            const CopySlot *c = &x->copies[i];
+            if (c->valid && c->tex && c->addr == ramAddr && (best == COPY_SLOTS || c->made >= x->copies[best].made)) best = i;
+        }
+    x->copyGen++;
+    if (best == COPY_SLOTS)
+    {
+        if (ps)
+        {
+            retire(x, ps->tex);
+            ps->tex = NULL;
+            ps->line = 0;
+        }
+        return;
+    }
+    if (!ps)
+    {
+        ps = &x->pre[0];
+        for (i = 0; i < PRE_SLOTS; i++)
+        {
+            if (!x->pre[i].line) { ps = &x->pre[i]; break; }
+            if (x->pre[i].stamp < ps->stamp) ps = &x->pre[i];
+        }
+    }
+    {
+        CopySlot *c = &x->copies[best];
+        IDirect3DTexture9 *old = ps->tex;
+        u32 oldW = ps->texW, oldH = ps->texH;
+        ps->tex = c->tex;
+        ps->texW = c->texW;
+        ps->texH = c->texH;
+        ps->line = line + 1;
+        ps->stamp = ++x->preStamp;
+        if (old && oldW == c->texW && oldH == c->texH) c->tex = old;
+        else
+        {
+            retire(x, old);
+            c->tex = NULL;
+        }
+        c->valid = 0;
+    }
+}
+
 static void xg_copy(void *user, const CxGxCopy *c)
 {
     XbGx *x = (XbGx *)user;
@@ -2334,10 +2722,11 @@ static void xg_copy(void *user, const CxGxCopy *c)
     flush_vs(x);
     tCopy0 = now();
     bind_efb(x);
-    if (c->toXfb && g_cxGxDropXfb)
+    if (c->toXfb && c->drop)
     {
-        g_cxGxDropXfb = 0;
         if (x->lastXfb < XFB_SLOTS) x->holdXfb = 1;
+        for (i = 0; i < XFB_SLOTS; i++)
+            if (x->xfb[i].valid && x->xfb[i].addr == c->dest && i != x->lastXfb) x->xfb[i].valid = 0;
         x->stats.xfbDropped++;
     }
     else if (c->toXfb)
@@ -2366,6 +2755,8 @@ static void xg_copy(void *user, const CxGxCopy *c)
                 s->y = c->y;
                 s->w = c->w;
                 s->h = c->h;
+                s->stride = c->stride;
+                s->yScale = c->yScale;
                 s->made = ++x->xfbCounter;
                 s->valid = 1;
                 x->newFrame = 1;
@@ -2389,7 +2780,9 @@ static void xg_copy(void *user, const CxGxCopy *c)
                     slot = i;
                     break;
                 }
-                if (x->copies[i].made < x->copies[slot].made) slot = i;
+                if (x->copies[i].used < x->copies[slot].used ||
+                    (x->copies[i].used == x->copies[slot].used && x->copies[i].made < x->copies[slot].made))
+                    slot = i;
             }
         else
             slot = i;
@@ -2413,14 +2806,20 @@ static void xg_copy(void *user, const CxGxCopy *c)
             s->made = x->frame;
             s->valid = 1;
             x->copyGen++;
+            if (((g_gxCopyLive >> (c->format & 15)) & 1) && x->liveN < LIVE_MAX && !(x->xfbCopies & 3))
+            {
+                u32 k;
+                for (k = 0; k < x->liveN && x->live[k] != slot; k++) {}
+                if (k == x->liveN) x->live[x->liveN++] = slot;
+            }
         }
         x->stats.efbCopies++;
     }
     x->stats.tCopy += now() - tCopy0;
     if (g_gxLogFrame >= 0 && x->sys->frames - (u64)g_gxLogFrame < 4)
-        CX_INFO("[gxlog] copy %s to %08X: %u,%u %ux%u format %u intensity %u depth %u half %u clear %u (colour %08X z %06X, updates c%u a%u z%u)",
+        CX_INFO("[gxlog] copy %s to %08X: %u,%u %ux%u format %u intensity %u depth %u half %u clear %u (colour %08X z %06X, updates c%u a%u z%u), filter %u/%u/%u gamma %u",
                 c->toXfb ? "xfb" : "tex", c->dest, c->x, c->y, c->w, c->h, c->format, c->intensity, c->depth, c->half, c->clear,
-                c->clearColor, c->clearZ, c->colorUpdate, c->alphaUpdate, c->zUpdate);
+                c->clearColor, c->clearZ, c->colorUpdate, c->alphaUpdate, c->zUpdate, c->filtP, c->filtC, c->filtN, c->gamma);
     if (c->clear && !g_gxCopyNoClear)
     {
         D3DRECT r;
@@ -2484,6 +2883,7 @@ static void xg_copy(void *user, const CxGxCopy *c)
             invalidate_states(x);
         }
     }
+    if (c->toXfb && (x->liveN || x->rbN[0] || x->rbN[1])) live_readback(x);
 }
 
 int xb_gx_new_frame(XbGx *x) { return x && x->newFrame; }
@@ -2650,14 +3050,18 @@ void xb_gx_present(XbGx *x, u32 xfbAddr, void (*overlay)(void *user), void *user
     if (x->vsN) x->stats.breaks[11]++;
     flush(x);
     flush_vs(x);
-    u32 used[XFB_SLOTS], nUsed = 0, line[XFB_SLOTS], picH = 0, k, j;
+    u32 used[XFB_SLOTS], nUsed = 0, line[XFB_SLOTS], col[XFB_SLOTS], picH = 0, picW = 0, k, j;
     for (i = 0; i < XFB_SLOTS; i++)
     {
         const XfbSlot *t = &x->xfb[i];
-        u32 stride = ((t->w * 2 + 31) & ~31u), off = t->addr - addr;
-        if (!t->valid || !stride || off >= stride * 576 || off % stride) continue;
-        if (nUsed && x->xfb[used[0]].w != t->w) continue;
+        u32 stride = g_gxXfbStride && t->stride >= t->w * 2 ? t->stride : ((t->w * 2 + 31) & ~31u), off = t->addr - addr, c;
+        if (!t->valid || !stride || off >= stride * 576) continue;
+        c = (off % stride) / 2;
+        if (!g_gxXfbStride && c) continue;
+        if ((off % stride) & 1 || c + t->w > stride / 2) continue;
+        if (nUsed && x->xfb[used[0]].w != t->w && (!g_gxXfbStride || x->xfb[used[0]].stride != t->stride || !t->stride)) continue;
         used[nUsed] = i;
+        col[nUsed] = c;
         line[nUsed++] = off / stride;
     }
     for (k = 1; k < nUsed; k++)
@@ -2674,11 +3078,14 @@ void xb_gx_present(XbGx *x, u32 xfbAddr, void (*overlay)(void *user), void *user
             if (line[k] < line[top]) top = k;
         top = line[top] + x->xfb[used[top]].h;
         for (k = 0; k < nUsed; k++)
-            if (line[k] < top) used[n] = used[k], line[n++] = line[k];
+            if (line[k] < top) used[n] = used[k], col[n] = col[k], line[n++] = line[k];
         nUsed = n;
     }
     for (k = 0; k < nUsed; k++)
+    {
         if (line[k] + x->xfb[used[k]].h > picH) picH = line[k] + x->xfb[used[k]].h;
+        if (col[k] + x->xfb[used[k]].w > picW) picW = col[k] + x->xfb[used[k]].w;
+    }
     {
         static u32 lastViW, lastViH, lastN, lastPicH, lastCopyH;
         u32 vw = g_xbViW, vh = g_xbViH, ch = nUsed ? x->xfb[used[0]].h : 0;
@@ -2689,12 +3096,19 @@ void xb_gx_present(XbGx *x, u32 xfbAddr, void (*overlay)(void *user), void *user
             lastViW = vw, lastViH = vh, lastN = nUsed, lastPicH = picH, lastCopyH = ch;
         }
     }
-    if (nUsed == 1 && line[0]) nUsed = 0;
+    if (nUsed == 1 && line[0] && !col[0]) nUsed = 0;
+    if (nUsed == 1 && col[0])
+    {
+        u32 viW = x->xfb[used[0]].stride / 2;
+        if (picW < viW) picW = viW;
+        if (picH < g_xbViH && g_xbViH <= 576) picH = g_xbViH;
+    }
     if (x->holdXfb && x->lastXfb < XFB_SLOTS && x->xfb[x->lastXfb].valid)
     {
         used[0] = x->lastXfb;
-        line[0] = 0;
+        line[0] = col[0] = 0;
         picH = x->xfb[x->lastXfb].h;
+        picW = x->xfb[x->lastXfb].w;
         nUsed = 1;
     }
     if (!nUsed)
@@ -2704,8 +3118,9 @@ void xb_gx_present(XbGx *x, u32 xfbAddr, void (*overlay)(void *user), void *user
         if (best < XFB_SLOTS)
         {
             used[0] = best;
-            line[0] = 0;
+            line[0] = col[0] = 0;
             picH = x->xfb[best].h;
+            picW = x->xfb[best].w;
             nUsed = 1;
         }
     }
@@ -2715,11 +3130,17 @@ void xb_gx_present(XbGx *x, u32 xfbAddr, void (*overlay)(void *user), void *user
         if (x->ramShow == 1)
         {
             used[0] = XFB_SLOTS;
-            line[0] = 0;
+            line[0] = col[0] = 0;
             picH = x->xfb[XFB_SLOTS].h;
+            picW = x->xfb[XFB_SLOTS].w;
             nUsed = 1;
         }
         x->ramShow = 0;
+    }
+    u32 clipH = 0;
+    if (g_gxViCrop && nUsed > 1 && g_xbViH >= 200 && g_xbViH <= 576 && picH > g_xbViH + 1)
+    {
+        picH = clipH = g_xbViH;
     }
     x->dev->SetRenderTarget(1, NULL);
     x->dev->SetRenderTarget(0, x->backBuffer);
@@ -2732,17 +3153,41 @@ void xb_gx_present(XbGx *x, u32 xfbAddr, void (*overlay)(void *user), void *user
         const XfbSlot *s = &x->xfb[used[k]];
         float u0 = (float)s->x / CX_EFB_W, v0 = (float)s->y / CX_EFB_H;
         float u1 = (float)(s->x + s->w) / CX_EFB_W, v1 = (float)(s->y + s->h) / CX_EFB_H;
+        float shownH = (float)s->h, partH = (float)s->h;
+        if (clipH)
+        {
+            if (line[k] >= clipH) continue;
+            if (line[k] + s->h > clipH)
+            {
+                partH = shownH = (float)(clipH - line[k]);
+                v1 = ((float)s->y + shownH) / CX_EFB_H;
+            }
+        }
+        if (g_gxViCrop && nUsed == 1 && used[k] < XFB_SLOTS && s->yScale > 0.0f)
+        {
+            float lines = 1.0f + (float)(s->h - 1) * s->yScale, vi = (float)g_xbViH;
+            if (vi >= 200.0f && lines > vi + 1.0f)
+            {
+                shownH = (float)s->h * vi / lines;
+                v1 = ((float)s->y + shownH) / CX_EFB_H;
+            }
+        }
         float zk = (float)s_view.zoom / 100.0f, pw = (s_view.stretch ? 1280.0f : 960.0f) * zk, ph = 720.0f * zk;
         float px = (1280.0f - pw) * 0.5f + (float)s_view.offsetX, py = (720.0f - ph) * 0.5f + (float)s_view.offsetY;
         py += ph * (float)line[k] / (float)picH;
-        ph = ph * (float)s->h / (float)picH;
+        ph = ph * partH / (float)picH;
+        if (picW > s->w)
+        {
+            px += pw * (float)col[k] / (float)picW;
+            pw = pw * (float)s->w / (float)picW;
+        }
         float gamma = s_view.brightness == 2 ? 0.7f : s_view.brightness == 1 ? 0.85f : 1.0f;
         DWORD filt = s_view.filter ? D3DTEXF_POINT : D3DTEXF_LINEAR;
         IDirect3DPixelShader9 *ps = display_shader(x);
         float k4[16] = {
             1.0f / CX_EFB_W, 1.0f / CX_EFB_H, (float)CX_EFB_W, (float)CX_EFB_H,
-            u1, v1, (float)s->w, (float)s->h,
-            (float)(s->h > 300 ? s->h / 2 : s->h), gamma, 0, 0,
+            u1, v1, (float)s->w, shownH,
+            (float)(s->h > 300 ? shownH * 0.5f : shownH), gamma, 0, 0,
             u0, v0, 0, 0,
         };
         PresentVtx q[4];
@@ -2898,6 +3343,8 @@ XbGx *xb_gx_create(CxSystem *sys, IDirect3DDevice9 *dev)
     x->dev = dev;
     x->backBuffer = x->efbColor = x->efbDepth = x->efbZColor = x->convert = NULL;
     x->copySrc = NULL;
+    x->copySrcZ = NULL;
+    x->copySrcZA = NULL;
     x->vsQuad = NULL;
     x->decl = x->declPresent = NULL;
     x->shotTex = NULL;
@@ -2952,6 +3399,16 @@ XbGx *xb_gx_create(CxSystem *sys, IDirect3DDevice9 *dev)
     x->efbBound = 0;
     x->newFrame = 0;
     memset(x->copies, 0, sizeof(x->copies));
+    memset(x->pre, 0, sizeof(x->pre));
+    memset(x->rbTex, 0, sizeof(x->rbTex));
+    memset(x->rbN, 0, sizeof(x->rbN));
+    memset(x->rbStats, 0, sizeof(x->rbStats));
+    memset(x->rbLast, 0, sizeof(x->rbLast));
+    x->rbCur = 0;
+    x->liveN = 0;
+    x->rbUntiled = NULL;
+    cx_gx_ramq_reset();
+    x->preStamp = 0;
     memset(x->xfb, 0, sizeof(x->xfb));
     memset(&x->stats, 0, sizeof(x->stats));
     invalidate_states(x);
@@ -2969,7 +3426,14 @@ XbGx *xb_gx_create(CxSystem *sys, IDirect3DDevice9 *dev)
     sp.Base = EDRAM_CONVERT;
     dev->CreateRenderTarget(CX_EFB_W, CX_EFB_H, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &x->convert, &sp);
     if (FAILED(dev->CreateTexture(CX_EFB_W, CX_EFB_H, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &x->copySrc, NULL))) x->copySrc = NULL;
-    g_cxPsDepthOut = 1;
+    if (g_gxZResolve && SUCCEEDED(dev->CreateTexture(CX_EFB_W, CX_EFB_H, 1, 0, D3DFMT_D24S8, D3DPOOL_DEFAULT, &x->copySrcZ, NULL)) && x->copySrcZ)
+    {
+        x->copySrcZA = new D3DTexture;
+        XGSetTextureHeader(CX_EFB_W, CX_EFB_H, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, 0, 0, CX_EFB_W * 4, x->copySrcZA, NULL, NULL);
+        XGOffsetBaseTextureAddress(x->copySrcZA, (void *)(x->copySrcZ->Format.BaseAddress << GPU_TEXTURE_ADDRESS_SHIFT), NULL);
+    }
+    else x->copySrcZ = NULL;
+    g_cxPsDepthOut = x->copySrcZA ? 0 : 1;
     g_cxPsNoDepth = (g_gxDebug & 2) != 0;
     g_cxPsDepthViz = (g_gxDebug & 8) != 0;
     g_cxPsBatchViz = (g_gxDebug & 16) != 0;
@@ -3012,6 +3476,7 @@ XbGx *xb_gx_create(CxSystem *sys, IDirect3DDevice9 *dev)
     x->be.copy = xg_copy;
     x->be.drawVs = g_gxCpuTransform ? NULL : xg_draw_vs;
     x->be.tmemWrite = xg_tmem_write;
+    x->be.preload = xg_preload;
     x->be.vsBegin = g_gxCpuTransform ? NULL : xg_vs_begin;
     x->be.vsFetchBegin = g_gxCpuTransform ? NULL : xg_vs_fetch_begin;
     x->be.vsEnd = g_gxCpuTransform ? NULL : xg_vs_end;
@@ -3019,6 +3484,7 @@ XbGx *xb_gx_create(CxSystem *sys, IDirect3DDevice9 *dev)
     x->be.dlDraw = g_gxCpuTransform ? NULL : xg_dl_draw;
     x->be.dlGen = xg_dl_gen;
     x->be.dlPaused = xg_dl_paused;
+    x->be.tmemLoaded = NULL;
     x->dlcV = NULL;
     x->dlcI = NULL;
     x->dlcHv = x->dlcHi = x->dlcGen = 0;
@@ -3084,10 +3550,16 @@ void xb_gx_free(XbGx *x)
     free(x->ramRunEnd);
     for (i = 0; i < COPY_SLOTS; i++)
         if (x->copies[i].tex) x->copies[i].tex->Release();
+    for (i = 0; i < PRE_SLOTS; i++)
+        if (x->pre[i].tex) x->pre[i].tex->Release();
     for (i = 0; i <= XFB_SLOTS; i++)
         if (x->xfb[i].tex) x->xfb[i].tex->Release();
     if (x->dummy) x->dummy->Release();
     if (x->shotTex) x->shotTex->Release();
+    for (i = 0; i < 2; i++)
+        if (x->rbTex[i]) x->rbTex[i]->Release();
+    free(x->rbUntiled);
+    for (i = 0; i < LIVE_MAX; i++) free(x->rbLast[i].data);
     if (g_xbExitStep) g_xbExitStep("gx: buffers");
     free(x->batch);
     free(x->vsV);
@@ -3127,6 +3599,8 @@ void xb_gx_free(XbGx *x)
     if (x->efbZColor) x->efbZColor->Release();
     if (x->convert) x->convert->Release();
     if (x->copySrc) x->copySrc->Release();
+    delete x->copySrcZA;
+    if (x->copySrcZ) x->copySrcZ->Release();
     if (x->vsQuad) x->vsQuad->Release();
     {
         std::map<u32, IDirect3DPixelShader9 *>::iterator it;

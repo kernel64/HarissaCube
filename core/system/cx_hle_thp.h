@@ -35,6 +35,7 @@ extern struct CxSystem *g_cxThpSys;
 extern int g_cxThpOn;
 void cx_thp_find(struct CxSystem *s);
 extern int g_cxThpStaged;
+extern int g_cxThpSplitNoSync;
 void cx_thp_commit(u32 slot);
 void cx_thp_worker_begin(void (*kick)(void *user), void (*yield)(void *user), void *user, u32 workers);
 void cx_thp_worker_end(void);

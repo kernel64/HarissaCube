@@ -62,12 +62,13 @@ static void pi_write(CxSystem *s, u32 off, u32 v)
     case 0x10: s->pi.fifoEnd = v & (g_cxWii ? 0x1FFFFFE0u : 0x03FFFFE0u); break;
     case 0x14: s->pi.fifoWp = v & (g_cxWii ? 0x1FFFFFE0u : 0x03FFFFE0u); break;
     case 0x18:
-        if (v & 1) s->gpu.gatherCount = 0;
+        if (v & 1) cx_gpu_gather_reset(s);
         break;
     case 0x1C: s->pi.errorCause = v & 7; break;
     case 0x24:
         s->pi.resetCode = v;
         CX_INFO("[pi] reset code %08X", v);
+        if (!g_cxWii && !(v & 4)) cx_di_pi_reset(s);
         break;
     case 0x28: s->pi.unknown = v & 0x3FF; break;
     case 0x30: s->pi.busStrength = v & 0x07FFFFFF; break;

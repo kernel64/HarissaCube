@@ -4,6 +4,7 @@
 #include "cx_wii.h"
 #include "cx_wii_internal.h"
 
+#include <math.h>
 #include <string.h>
 
 #include "../common/cx_crc32.h"
@@ -103,6 +104,173 @@ static u32 s_spkPhase[REMOTES];
 int g_cxWiimoteSideways = 1;
 int g_cxWiiMplus;
 int g_cxWiiGyroMap;
+int g_cxWiiShake = 1;
+
+struct ShakeMotion
+{
+    float pos, vel, acc;
+};
+static ShakeMotion s_shakeMo[REMOTES][2];
+
+static double shake_stop(double v, double a, double j)
+{
+    double flip = v < 0 ? -1.0 : 1.0, v0 = v * flip, a0 = a * flip;
+    double t0 = a0 / j, d0 = a0 * a0 * a0 / (3 * j * j) + a0 * v0 / j;
+    double v1 = v0 + a0 * fabs(t0) - (t0 < 0 ? -1.0 : 1.0) * j * t0 * t0 / 2;
+    double d1 = (v1 < 0 ? -1.0 : 1.0) * pow(fabs(v1), 1.5) / sqrt(j);
+    return (d0 + d1) * flip;
+}
+
+static void shake_step(ShakeMotion *m, int held, float dt)
+{
+    const float half = 0.05f, quarter = 1.0f / 6.0f / 4.0f;
+    float target = held ? half : 0.0f, apos = (float)fabs(m->pos), reach, jerk, offset, so, j, dp;
+    if (target != 0 && (m->vel < 0 || m->pos / target > 0.5f)) target = -target;
+    reach = apos > (float)fabs(target) ? apos : (float)fabs(target);
+    if (reach == 0)
+    {
+        m->vel = m->acc = 0;
+        return;
+    }
+    jerk = reach / (quarter * quarter * quarter);
+    offset = target - m->pos;
+    so = offset - (float)shake_stop(m->vel, m->acc, jerk);
+    j = so > 0 ? jerk : so < 0 ? -jerk : 0;
+    m->acc += j * dt;
+    m->vel += m->acc * dt + j * dt * dt / 2;
+    dp = m->vel * dt + m->acc * dt * dt / 2 + j * dt * dt * dt / 6;
+    if (offset == 0 ? dp != 0 : dp / offset > 1.0f)
+    {
+        m->acc = m->vel = 0;
+        m->pos = target;
+    }
+    else
+        m->pos += dp;
+}
+
+static void shake_run(int n, u32 buttons, float dt)
+{
+    int steps = (int)(dt / 0.005f) + 1, i;
+    for (i = 0; i < steps; i++)
+    {
+        shake_step(&s_shakeMo[n][0], (buttons >> CX_WII_SHAKE) & 1, dt / (float)steps);
+        shake_step(&s_shakeMo[n][1], (buttons >> CX_WII_NSHAKE) & 1, dt / (float)steps);
+    }
+}
+
+static u8 shake_byte(const ShakeMotion *m, int rest, int oneG)
+{
+    int v = rest + (int)floor(m->acc / 9.80665f * (float)oneG + 0.5f);
+    return (u8)(v < 0 ? 0 : v > 255 ? 255 : v);
+}
+
+void cx_wii_shake_test(const u8 *held, u8 *acc, u32 n)
+{
+    ShakeMotion m;
+    u32 i;
+    int k;
+    memset(&m, 0, sizeof(m));
+    for (i = 0; i < n; i++)
+    {
+        for (k = 0; k < 4; k++) shake_step(&m, held[i] != 0, 1.0f / 240.0f);
+        acc[i * 3] = acc[i * 3 + 1] = shake_byte(&m, 0x80, 0x1A);
+        acc[i * 3 + 2] = shake_byte(&m, 0x9A, 0x1A);
+    }
+}
+
+struct TiltMotion
+{
+    float ang[2], vel[2];
+};
+static TiltMotion s_tiltMo[REMOTES];
+int g_cxWiiTiltDeg = 60;
+int g_cxWiiTiltPad[4];
+
+static void tilt_step(TiltMotion *m, const float *target, float dt)
+{
+    const float maxAcc = 7.0f * 7.0f * 6.2831853f;
+    int i;
+    for (i = 0; i < 2; i++)
+    {
+        float v = m->vel[i], stop = v * v / (2 * (v < 0 ? -maxAcc : maxAcc));
+        float offset = target[i] - m->ang[i], so = offset - stop;
+        float a = so > 0 ? maxAcc : so < 0 ? -maxAcc : 0, change;
+        m->vel[i] += a * dt;
+        change = m->vel[i] * dt + a * dt * dt / 2;
+        if (fabsf(offset) < 0.0001f || change / offset > 1.0f)
+        {
+            m->vel[i] = (target[i] - m->ang[i]) / dt;
+            m->ang[i] = target[i];
+            if (fabsf(offset) < 0.0001f) m->vel[i] = 0;
+        }
+        else
+            m->ang[i] += change;
+    }
+}
+
+static void tilt_run(TiltMotion *m, int tx, int ty, float dt)
+{
+    float maxRad = (float)g_cxWiiTiltDeg * 0.0174532925f, t[2], fx = tx / 32767.0f, fy = ty / 32767.0f;
+    int steps = (int)(dt / 0.005f) + 1, i;
+    if (fx > 1) fx = 1;
+    if (fx < -1) fx = -1;
+    if (fy > 1) fy = 1;
+    if (fy < -1) fy = -1;
+    t[0] = fy * maxRad;
+    t[1] = -fx * maxRad;
+    for (i = 0; i < steps; i++) tilt_step(m, t, dt / (float)steps);
+}
+
+static int tilt_level(const TiltMotion *m)
+{
+    return m->ang[0] == 0 && m->ang[1] == 0 && m->vel[0] == 0 && m->vel[1] == 0;
+}
+
+static void tilt_gravity(const TiltMotion *m, int side, float *g)
+{
+    float p = m->ang[0], r = -m->ang[1];
+    float x = sinf(r) * cosf(p), y = sinf(p), z = cosf(r) * cosf(p);
+    if (side)
+    {
+        g[0] = y;
+        g[1] = -x;
+    }
+    else
+    {
+        g[0] = x;
+        g[1] = y;
+    }
+    g[2] = z;
+}
+
+static u32 accel10(float gs)
+{
+    int v = 0x200 + (int)floor(gs * 0x68 + 0.5f);
+    return (u32)(v < 0 ? 0 : v > 1023 ? 1023 : v);
+}
+
+static void tilt_accel(const TiltMotion *m, const ShakeMotion *sh, int side, u32 *out)
+{
+    float g[3], sa = sh ? sh->acc / 9.80665f : 0.0f;
+    int i;
+    tilt_gravity(m, side, g);
+    for (i = 0; i < 3; i++) out[i] = accel10(g[i] + sa);
+}
+
+void cx_wii_tilt_test(int sideways, const s16 *tx, const s16 *ty, u16 *acc, u32 n)
+{
+    TiltMotion m;
+    u32 i, v[3];
+    memset(&m, 0, sizeof(m));
+    for (i = 0; i < n; i++)
+    {
+        tilt_run(&m, tx[i], ty[i], 1.0f / 60.0f);
+        tilt_accel(&m, NULL, sideways, v);
+        acc[i * 3] = (u16)v[0];
+        acc[i * 3 + 1] = (u16)v[1];
+        acc[i * 3 + 2] = (u16)v[2];
+    }
+}
 
 struct MotionPlus
 {
@@ -113,6 +281,8 @@ struct MotionPlus
     u8 reg[256];
 };
 static MotionPlus s_mp[REMOTES];
+static float s_ptrVel[REMOTES][2];
+
 static u8 s_extWait[REMOTES];
 
 enum { MP_ACTIVATING = 0x00, MP_PREP_X = 0x02, MP_X_READY = 0x0E, MP_PREP_Y = 0x14, MP_Y_READY = 0x1A };
@@ -237,6 +407,7 @@ void cx_wii_bt_from_v1(void)
 void cx_wii_bt_mp_clear(void)
 {
     memset(s_mp, 0, sizeof(s_mp));
+    memset(s_ptrVel, 0, sizeof(s_ptrVel));
     memset(s_extWait, 0, sizeof(s_extWait));
 }
 
@@ -244,6 +415,7 @@ void cx_wii_bt_reset(void)
 {
     int i;
     memset(s_mp, 0, sizeof(s_mp));
+    memset(s_ptrVel, 0, sizeof(s_ptrVel));
     memset(s_extWait, 0, sizeof(s_extWait));
     s_evHead = s_evCount = 0;
     s_aclHead = s_aclCount = 0;
@@ -255,6 +427,8 @@ void cx_wii_bt_reset(void)
     s_fieldAt = 0;
     s_tickPeriod = 0;
     memset(s_rm, 0, sizeof(s_rm));
+    memset(s_shakeMo, 0, sizeof(s_shakeMo));
+    memset(s_tiltMo, 0, sizeof(s_tiltMo));
     for (i = 0; i < REMOTES; i++)
     {
         s_rm[i].mode = 0x30;
@@ -684,6 +858,7 @@ static void l2cap_signal(int n, const u8 *d, u32 len)
 }
 
 CxWiiInput g_cxWiiIn[4];
+int g_cxWiiPtrAbs[4];
 int g_cxWiiExt[4];
 
 static const CxWiiInput *wii_in(CxSystem *s, int n)
@@ -726,6 +901,13 @@ static const CxWiiInput *wii_in(CxSystem *s, int n)
     }
     g.px = (s16)((pd->cX - 128) * 256);
     g.py = (s16)((pd->cY - 128) * 256);
+    g.ptrAbs = (u8)(g_cxWiiPtrAbs[n] != 0);
+    if (g_cxWiiTiltPad[n] && g.ext != CX_WII_EXT_CLASSIC)
+    {
+        int tx = (pd->cX - 128) * 258, ty = (pd->cY - 128) * 258;
+        g.tx = (s16)(tx > 32767 ? 32767 : tx < -32767 ? -32767 : tx);
+        g.ty = (s16)(ty > 32767 ? 32767 : ty < -32767 ? -32767 : ty);
+    }
     return &g;
 }
 
@@ -893,7 +1075,13 @@ static void ext_update(Remote *r, const CxWiiInput *in)
     if (r->ext == CX_WII_EXT_NUNCHUK)
     {
         u8 az = 0xB3, ax = 0x80, ay = 0x80, bt = 0x03;
-        if (b & (1u << CX_WII_NSHAKE))
+        if (g_cxWiiShake)
+        {
+            const ShakeMotion *m = &s_shakeMo[r - s_rm][1];
+            ax = ay = shake_byte(m, 0x80, 0x33);
+            az = shake_byte(m, 0xB3, 0x33);
+        }
+        else if (b & (1u << CX_WII_NSHAKE))
         {
             r->nshake++;
             ax = (r->nshake & 2) ? 0x30 : 0xD0;
@@ -1048,7 +1236,7 @@ static void mp_field(Remote *r, int n)
     }
 }
 
-static void mp_gyro(const CxWiiInput *in, u16 *val, u8 *slow)
+static void mp_gyro(int n, const CxWiiInput *in, u16 *val, u8 *slow)
 {
     float sx = in->px / 32767.0f, sy = in->py / 32767.0f, rate = (in->buttons & (1u << CX_WII_SHAKE)) ? 900.0f : 120.0f;
     float rad[3];
@@ -1056,6 +1244,11 @@ static void mp_gyro(const CxWiiInput *in, u16 *val, u8 *slow)
     rad[0] = -sy * (sy < 0 ? -sy : sy) * rate * 0.0174533f;
     rad[1] = 0;
     rad[2] = -sx * (sx < 0 ? -sx : sx) * rate * 0.0174533f;
+    if (in->ptrAbs && !(in->buttons & (1u << CX_WII_SHAKE)))
+    {
+        rad[0] = -s_ptrVel[n][1] * 10.0f * 0.0174533f;
+        rad[2] = -s_ptrVel[n][0] * 12.5f * 0.0174533f;
+    }
     if (g_cxWiiGyroMap & 1) rad[0] = -rad[0];
     if (g_cxWiiGyroMap & 2) rad[2] = -rad[2];
     if (g_cxWiiGyroMap & 4) { rad[1] = rad[2]; rad[2] = 0; }
@@ -1114,7 +1307,7 @@ static void mp_prepare(Remote *r, int n, const CxWiiInput *in)
     {
         u16 v[3];
         u8 sl[3];
-        mp_gyro(in, v, sl);
+        mp_gyro(n, in, v, sl);
         d[0] = (u8)v[2];
         d[1] = (u8)v[1];
         d[2] = (u8)v[0];
@@ -1160,23 +1353,44 @@ static void mp_write(Remote *r, int n, u32 slave, u32 a, const u8 *v, u32 sz)
     }
 }
 
-enum { CAM_W = 1024, CAM_H = 768, BAR_GAP = 140 };
+enum { CAM_W = 1024, CAM_H = 768 };
 
-static void camera_points(const Remote *r, int *x, int *y)
+static void camera_points(const Remote *r, int *x, int *y, int *size)
 {
-    int mx = (int)(CAM_W / 2 + r->ptrX * 420), my = (int)(CAM_H / 2 + r->ptrY * 300);
-    x[0] = mx - BAR_GAP / 2;
-    x[1] = mx + BAR_GAP / 2;
-    y[0] = y[1] = my;
+    const float deg = 0.0174532925f, sep = 0.2f, dist = 2.0f, height = 0.1f;
+    const float fovX = 42.0f * deg, ar = 4.0f / 3.0f, tanY = tanf(fovX / ar * 0.5f), zn = 0.001f, zf = 1000.0f;
+    float a = 10.0f * deg * r->ptrY, b = 12.5f * deg * r->ptrX;
+    float ca = cosf(a), sa = sinf(a), cb = cosf(b), sb = sinf(b);
+    int i;
+    for (i = 0; i < 2; i++)
+    {
+        float vx = i ? sep / 2 : -sep / 2, vy = -dist, vz = height;
+        float y1 = ca * vy - sa * vz, z1 = sa * vy + ca * vz;
+        float x2 = cb * vx - sb * y1, y2 = sb * vx + cb * y1, z2 = z1;
+        float x3 = x2, y3 = -z2, z3 = y2;
+        float cx = x3 / (ar * tanY), cy = y3 / tanY, cz = -(zf + zn) / (zf - zn) * z3 - 2 * zf * zn / (zf - zn), w = -z3;
+        int px, py;
+        x[i] = -1;
+        if (cz < 0 || w <= 0) continue;
+        px = (int)((1 - cx / w) * CAM_W / 2);
+        py = (int)((1 - cy / w) * CAM_H / 2);
+        if (px < 0 || py < 0 || px >= CAM_W || py >= CAM_H) continue;
+        x[i] = px;
+        y[i] = py;
+        {
+            int s = (int)(2.37f * powf(cz, -0.778f) + 0.5f);
+            size[i] = s < 1 ? 1 : s > 15 ? 15 : s;
+        }
+    }
 }
 
 static void camera_bytes(const Remote *r, u8 *out, u32 len)
 {
-    int x[2], y[2], i, ok[2];
+    int x[2], y[2], size[2], i, ok[2];
     memset(out, 0xFF, len);
     if (!(r->irClock && r->irLogic) || r->irReg[0x30] != 0x08) return;
-    camera_points(r, x, y);
-    for (i = 0; i < 2; i++) ok[i] = x[i] >= 0 && x[i] < CAM_W && y[i] >= 0 && y[i] < CAM_H;
+    camera_points(r, x, y, size);
+    for (i = 0; i < 2; i++) ok[i] = x[i] >= 0;
     if (len == 12 && r->irReg[0x33] == 3)
     {
         for (i = 0; i < 2; i++)
@@ -1184,7 +1398,7 @@ static void camera_bytes(const Remote *r, u8 *out, u32 len)
             {
                 out[3 * i] = (u8)x[i];
                 out[3 * i + 1] = (u8)y[i];
-                out[3 * i + 2] = (u8)(3 | ((x[i] >> 8) & 3) << 4 | ((y[i] >> 8) & 3) << 6);
+                out[3 * i + 2] = (u8)(size[i] | ((x[i] >> 8) & 3) << 4 | ((y[i] >> 8) & 3) << 6);
             }
     }
     else if (len == 10 && r->irReg[0x33] == 1)
@@ -1481,6 +1695,9 @@ static void data_report(CxSystem *s, int n)
     u8 rep[24], *p;
     u32 len = 2, mode = r->mode, ir = 0, ext = 0;
     int accel = mode == 0x31 || mode == 0x33 || mode == 0x35 || mode == 0x37;
+    shake_run(n, in->buttons, g_cxWiiMplus && s_tickPeriod ? 1.0f / 180.0f : 1.0f / 60.0f);
+    tilt_run(&s_tiltMo[n], in->ext == CX_WII_EXT_CLASSIC ? 0 : in->tx, in->ext == CX_WII_EXT_CLASSIC ? 0 : in->ty,
+             g_cxWiiMplus && s_tickPeriod ? 1.0f / 180.0f : 1.0f / 60.0f);
     if (mode < 0x30 || mode > 0x3D) return;
     memset(rep, 0, sizeof(rep));
     buttons_now(s, n, rep);
@@ -1488,12 +1705,28 @@ static void data_report(CxSystem *s, int n)
     if (accel)
     {
         u8 ax = 0x80, ay = 0x80, az = 0x9A;
-        if (in->buttons & (1u << CX_WII_SHAKE))
+        if (g_cxWiiShake)
+        {
+            const ShakeMotion *m = &s_shakeMo[n][0];
+            ax = ay = shake_byte(m, 0x80, 0x1A);
+            az = shake_byte(m, 0x9A, 0x1A);
+        }
+        else if (in->buttons & (1u << CX_WII_SHAKE))
         {
             r->shake++;
             ax = (r->shake & 2) ? 0x20 : 0xE0;
             ay = (r->shake & 2) ? 0xE0 : 0x20;
             az = (r->shake & 2) ? 0xFF : 0x40;
+        }
+        if (!tilt_level(&s_tiltMo[n]))
+        {
+            u32 v[3];
+            tilt_accel(&s_tiltMo[n], g_cxWiiShake ? &s_shakeMo[n][0] : NULL, sideways(r), v);
+            ax = (u8)(v[0] >> 2);
+            ay = (u8)(v[1] >> 2);
+            az = (u8)(v[2] >> 2);
+            rep[0] |= (u8)((v[0] & 3) << 5);
+            rep[1] |= (u8)(((v[1] >> 1) & 1) << 5 | ((v[2] >> 1) & 1) << 6);
         }
         rep[len++] = ax;
         rep[len++] = ay;
@@ -1613,8 +1846,21 @@ void cx_wii_bt_field(CxSystem *s)
                 k = 120.0f * sec / 12.5f;
                 ky = 120.0f * sec / 10.0f;
             }
-            r->ptrX += px * (px < 0 ? -px : px) * k;
-            r->ptrY += py * (py < 0 ? -py : py) * ky;
+            if (in->ptrAbs)
+            {
+                float sec = s_tickPeriod && g_cxWiiMplus ? (float)s_tickPeriod / (float)cx_hz() : 1.0f / 60.0f;
+                float a = sec / (sec + 0.05f), ox = r->ptrX, oy = r->ptrY;
+                r->ptrX += (px - r->ptrX) * a;
+                r->ptrY += (py - r->ptrY) * a;
+                s_ptrVel[n][0] = (r->ptrX - ox) / sec;
+                s_ptrVel[n][1] = (r->ptrY - oy) / sec;
+            }
+            else
+            {
+                r->ptrX += px * (px < 0 ? -px : px) * k;
+                r->ptrY += py * (py < 0 ? -py : py) * ky;
+                s_ptrVel[n][0] = s_ptrVel[n][1] = 0;
+            }
             if (r->ptrX < -1.1f) r->ptrX = -1.1f;
             if (r->ptrX > 1.1f) r->ptrX = 1.1f;
             if (r->ptrY < -1.1f) r->ptrY = -1.1f;

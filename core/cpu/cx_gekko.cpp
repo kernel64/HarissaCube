@@ -2,6 +2,8 @@
 // Copyright (C) 2026 Mohamed Aymen
 // SPDX-License-Identifier: GPL-2.0-only
 #include "cx_gekko.h"
+#include "../system/cx_core2.h"
+#include "../system/cx_split.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,8 +43,13 @@ void cx_gekko_free(CxGekko *c)
 
 static void schedule_dec(CxGekko *c);
 
+int g_cxIcKeepOff;
+static u32 s_icLine[64], s_icWord[64][8], s_icAny, s_icTold;
+
 void cx_gekko_reset(CxGekko *c)
 {
+    s_icAny = s_icTold = 0;
+    memset(s_icLine, 0xFF, sizeof(s_icLine));
     CxBus *bus = c->bus;
     u32 *ibat = c->ibat, *dbat = c->dbat;
     CxEventFn onEvent = c->onEvent;
@@ -184,7 +191,7 @@ static int page_table(CxGekko *c, u32 ea, int write, u32 *phys, u32 *pte1)
                 *phys = (w1 & 0xFFFFF000u) | (ea & 0xFFF);
                 *pte1 = w1;
                 g_cxMmuUsed = 1;
-                if ((ea & 0x1FFFFFFFu) < g_cxFmAliasEnd && !g_cxFmAlias) g_cxFmAlias = ea | 1;
+                if (!g_cxFmAlias && g_cxFmAliasEnd && cx_fm_aliases(ea)) g_cxFmAlias = ea | 1;
                 return 0;
             }
         }
@@ -282,13 +289,13 @@ void cx_gekko_vm_flush(CxGekko *c, int all, u32 ea)
 }
 
 u32 g_cxMmuUsed;
-u32 g_cxFmMb = 2, g_cxFmAliasEnd, g_cxFmAlias;
+u32 g_cxFmMb = 2, g_cxFmAliasEnd, g_cxFmAlias, g_cxFmFold;
 
 void cx_gekko_dsi(CxGekko *c, u32 ea, int write)
 {
     static u32 reported;
     g_cxMmuUsed = 1;
-    if ((ea & 0x1FFFFFFFu) < g_cxFmAliasEnd && !g_cxFmAlias) g_cxFmAlias = ea | 1;
+    if (!g_cxFmAlias && g_cxFmAliasEnd && cx_fm_aliases(ea)) g_cxFmAlias = ea | 1;
     if (reported++ < 8)
         CX_WARN("[gekko] DSI: %s %08X at pc %08X (msr %04X; r3 %08X r4 %08X r5 %08X r6 %08X lr %08X)", write ? "write" : "read", ea, c->pc,
                 c->msr & 0xFFFF, c->gpr[3], c->gpr[4], c->gpr[5], c->gpr[6], c->lr);
@@ -412,6 +419,7 @@ u32 cx_gekko_read(CxGekko *c, u32 ea, int size)
     }
     if (g_cxMemProf) memprof(c, phys, 0);
     if (g_cxStackProf) cx_stackprof_access(ea, phys, size, 0);
+    if (g_cxJobTrace) cx_jobtrace_access(c, phys, size, 0);
     if (g_cxRedProf)
     {
         u32 v = cx_bus_read(c->bus, phys, size);
@@ -449,6 +457,7 @@ void cx_gekko_write(CxGekko *c, u32 ea, u32 value, int size)
     }
     if (g_cxMemProf) memprof(c, phys, 1);
     if (g_cxStackProf) cx_stackprof_access(ea, phys, size, 1);
+    if (g_cxJobTrace) cx_jobtrace_access(c, phys, size, 1);
     if (g_cxRedProf) cx_redprof_store();
     cx_bus_write(c->bus, phys, value, size);
 }
@@ -460,8 +469,32 @@ void cx_gekko_write64(CxGekko *c, u32 ea, u64 value)
     cx_gekko_write(c, ea + 4, (u32)value, 4);
 }
 
+u32 g_cxExcCount[32];
+u32 g_cxExcPc[32];
+u32 g_cxExcStorm;
+u32 g_cxGameDead;
+
 static void enter(CxGekko *c, u32 srr0, u32 vector)
 {
+    u32 oldMsr = c->msr;
+    g_cxExcCount[(vector >> 8) & 31]++;
+    g_cxExcPc[(vector >> 8) & 31] = srr0;
+    if (vector == 0x700)
+    {
+        static u32 s_pc, s_n;
+        static u64 s_from;
+        if (srr0 != s_pc || c->cycles - s_from > cx_hz() || c->cycles < s_from)
+        {
+            s_pc = srr0;
+            s_n = 0;
+            s_from = c->cycles;
+        }
+        if (++s_n == 20000) g_cxExcStorm = srr0;
+    }
+    if (g_cxCore2On && cx_core2_exception(c, vector, srr0)) return;
+    if (g_cxSplitOn && cx_split_exception(c, vector, srr0)) return;
+    if (g_cxJobTrace) cx_jobtrace_exception(c, srr0);
+    if (g_cxSpanProf) cx_spanprof_exception(c, srr0);
 #if !defined(_XBOX)
     {
         static int s_left = -2;
@@ -488,6 +521,7 @@ static void enter(CxGekko *c, u32 srr0, u32 vector)
     c->msr = (c->msr & ~CX_MSR_LE) | ((c->msr & CX_MSR_ILE) ? CX_MSR_LE : 0);
     c->msr &= ~0x04EF36u;
     c->pc = c->npc = vector;
+    if (g_cxCore2On && ((oldMsr ^ c->msr) & CX_MSR_EE)) cx_core2_ee(c, oldMsr);
 }
 
 void cx_gekko_check_exceptions(CxGekko *c)
@@ -528,7 +562,7 @@ void cx_gekko_check_exceptions(CxGekko *c)
         enter(c, c->pc, 0x600);
         c->exceptions &= ~CX_EXC_ALIGNMENT;
     }
-    else if ((e & (CX_EXC_EXTERNAL | CX_EXC_PERFMON | CX_EXC_DECREMENTER)) && (c->msr & CX_MSR_EE))
+    else if ((e & (CX_EXC_EXTERNAL | CX_EXC_PERFMON | CX_EXC_DECREMENTER)) && (c->msr & CX_MSR_EE) && (!g_cxCore2On || cx_core2_irq_ok(c)))
     {
         u32 vector;
         if (e & CX_EXC_EXTERNAL)
@@ -571,6 +605,18 @@ void cx_gekko_fpscr_changed(CxGekko *c)
     }
 }
 
+void cx_gekko_ic_keep(CxGekko *c, u32 pc)
+{
+    u32 phys, k, any = 0, w[8], line = pc & ~31u, slot = (line >> 5) & 63;
+    if (g_cxIcKeepOff > 0 || cx_gekko_translate(c, line, 0, 0, &phys) || !cx_bus_ram_range(phys, 32)) return;
+    for (k = 0; k < 8; k++) any |= w[k] = cx_bus_read(c->bus, phys + 4 * k, 4);
+    if (!any) return;
+    if (!s_icAny) memset(s_icLine, 0xFF, sizeof(s_icLine));
+    s_icLine[slot] = line;
+    for (k = 0; k < 8; k++) s_icWord[slot][k] = w[k];
+    s_icAny = 1;
+}
+
 u32 cx_gekko_step(CxGekko *c)
 {
     u32 phys, inst;
@@ -583,6 +629,15 @@ u32 cx_gekko_step(CxGekko *c)
         return 1;
     }
     inst = cx_bus_read(c->bus, phys, 4);
+    if (inst == 0 && s_icAny && g_cxIcKeepOff <= 0 && s_icLine[(c->pc >> 5) & 63] == (c->pc & ~31u))
+    {
+        inst = s_icWord[(c->pc >> 5) & 63][(c->pc >> 2) & 7];
+        if (inst && !s_icTold && !g_cxIcKeepOff)
+        {
+            s_icTold = 1;
+            CX_INFO("[gekko] code at %08X zeroed itself with dcbz: it runs on from the instruction cache", c->pc);
+        }
+    }
     if (g_cxMemProf)
     {
         g_cxMemProf->insns++;
@@ -602,6 +657,8 @@ u32 cx_gekko_step(CxGekko *c)
     if (g_cxRedProf) cx_redprof_before(c, inst);
     if (g_cxStackProf) cx_stackprof_before(c, inst);
     if (g_cxCallProf) cx_callprof_before(c, inst);
+    if (g_cxJobTrace) cx_jobtrace_before(c, inst);
+    if (g_cxSpanProf) cx_spanprof_before(c, inst);
     cx_interp_execute(c, inst);
     if (c->exceptions) cx_gekko_check_exceptions(c);
     c->pc = c->npc;
@@ -609,12 +666,19 @@ u32 cx_gekko_step(CxGekko *c)
     if (g_cxRedProf) cx_redprof_after(c);
     if (g_cxStackProf) cx_stackprof_after(c);
     if (g_cxCallProf) cx_callprof_after(c);
+    if (g_cxJobTrace) cx_jobtrace_after(c);
+    if (g_cxSpanProf) cx_spanprof_after(c);
     return 1;
 }
+
+extern const u8 *g_cxMemWatch;
+static void memwatch_check(CxGekko *c, u32 pc, const char *what);
 
 void cx_gekko_events(CxGekko *c)
 {
     int ev;
+    if (g_cxCore2On) cx_core2_service(c);
+    if (g_cxMemWatch) memwatch_check(c, c->pc, "CPU before pc");
     for (;;)
     {
         u64 when = c->sched.next, now = c->cycles;
@@ -622,6 +686,7 @@ void cx_gekko_events(CxGekko *c)
         if (when < now) c->cycles = when;
         if (ev == CX_EV_DEC) dec_event(c);
         else if (c->onEvent) c->onEvent(c->eventCtx, c, ev);
+        if (g_cxMemWatch) memwatch_check(c, (u32)ev, "event");
         if (when < now) c->cycles = now + (c->cycles - when);
         if (c->exceptions) cx_gekko_check_exceptions(c);
     }
@@ -677,6 +742,8 @@ void cx_gekko_run(CxGekko *c, u64 cycles)
                 else if (c->pc == g_cxThpPc ? cx_thp_call(g_cxThpSys) : cx_thp_old_call(g_cxThpSys)) continue;
             }
             if (g_cxRecomp && cx_rc_interp_call(c)) continue;
+            if (g_cxCore2On && cx_core2_pc(c)) continue;
+            if (g_cxSplitOn && cx_split_pc(c)) continue;
             if (g_cxMemWatch)
             {
                 u32 at = c->pc;

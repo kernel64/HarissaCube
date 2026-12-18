@@ -4,6 +4,8 @@
 #include "cx_gx.h"
 
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "../common/cx_endian.h"
 #include "../hw/cx_hw.h"
@@ -13,6 +15,9 @@ enum
     FMT_I4 = 0, FMT_I8 = 1, FMT_IA4 = 2, FMT_IA8 = 3, FMT_RGB565 = 4, FMT_RGB5A3 = 5, FMT_RGBA8 = 6,
     FMT_C4 = 8, FMT_C8 = 9, FMT_C14X2 = 10, FMT_CMPR = 14
 };
+
+static u32 level_bytes(u32 w, u32 h, u32 fmt);
+static void preload_tex(CxSystem *s, u32 line, CxGxTex *t);
 
 void cx_gx_tex_setup(CxSystem *s, u32 map, CxGxTex *t)
 {
@@ -33,6 +38,109 @@ void cx_gx_tex_setup(CxSystem *s, u32 map, CxGxTex *t)
     t->lodBias = (float)(s8)((mode0 >> 9) & 0xFF) / 32.0f;
     t->minLod = (float)(bp[0x84 + o] & 0xFF) / 16.0f;
     t->maxLod = (float)((bp[0x84 + o] >> 8) & 0xFF) / 16.0f;
+    t->tmem = 0;
+    t->inval = g_cxTexQuickFmt && cx_gx_tex_quick_whole(t) ? g_cxTexInvalGen : 0;
+    if ((bp[0x8C + o] >> 21) & 1) preload_tex(s, bp[0x8C + o] & 0x7FFF, t);
+}
+
+enum { PRE_SLOTS = 16, PRE_COPIES = 8 };
+struct Preload
+{
+    u32 line;
+    u32 bytes, cap, stamp;
+    int copy;
+    u8 *data;
+};
+static Preload s_pre[PRE_SLOTS];
+static u32 s_preStamp, s_preCopies[PRE_COPIES], s_preCopyNext;
+
+void cx_gx_preload_reset(void)
+{
+    u32 k;
+    for (k = 0; k < PRE_SLOTS; k++) s_pre[k].line = 0, s_pre[k].copy = 0;
+    for (k = 0; k < PRE_COPIES; k++) s_preCopies[k] = 0xFFFFFFFFu;
+}
+
+void cx_gx_preload_copy(u32 addr)
+{
+    u32 k;
+    for (k = 0; k < PRE_COPIES; k++)
+        if (s_preCopies[k] == addr) return;
+    s_preCopies[s_preCopyNext++ % PRE_COPIES] = addr;
+}
+
+void cx_gx_preload(CxSystem *s)
+{
+    const u32 *bp = s->gpu.bpRegs;
+    u32 info = bp[0x63], count = info & 0x7FFF, type = (info >> 15) & 3;
+    u32 src = (bp[0x60] << 5) & g_cxRamMask, line = bp[0x61] & 0x7FFF, bytes = count * (type == 3 ? 64u : 32u), k;
+    Preload *p = NULL;
+    CxGxBackend *be = s->softGpu ? NULL : s->gxBackend;
+    int copy = 0;
+    if (!count || !(info & 0xFFFFFF)) return;
+    if (be && be->preload)
+        for (k = 0; k < PRE_COPIES; k++)
+            if (s_preCopies[k] == src) copy = 1;
+    for (k = 0; k < PRE_SLOTS; k++)
+        if (s_pre[k].line == line + 1) p = &s_pre[k];
+    if (be && !copy)
+    {
+        if (p)
+        {
+            if (p->copy && be->preload) be->preload(be->user, 0xFFFFFFFFu, line);
+            p->line = 0;
+            p->copy = 0;
+        }
+        return;
+    }
+    if (!p)
+    {
+        p = &s_pre[0];
+        for (k = 0; k < PRE_SLOTS; k++)
+        {
+            if (!s_pre[k].line) { p = &s_pre[k]; break; }
+            if (s_pre[k].stamp < p->stamp) p = &s_pre[k];
+        }
+        if (p->line && p->copy && be && be->preload) be->preload(be->user, 0xFFFFFFFFu, p->line - 1);
+    }
+    p->line = line + 1;
+    p->stamp = ++s_preStamp;
+    p->copy = copy;
+    p->bytes = bytes;
+    if (copy)
+    {
+        be->preload(be->user, src, line);
+        return;
+    }
+    if (src >= g_cxRamAlloc) { p->line = 0; return; }
+    if (src + bytes > g_cxRamAlloc) p->bytes = bytes = g_cxRamAlloc - src;
+    if (p->cap < bytes)
+    {
+        free(p->data);
+        p->data = (u8 *)malloc(bytes);
+        p->cap = p->data ? bytes : 0;
+        if (!p->data) { p->line = 0; return; }
+    }
+    memcpy(p->data, s->bus.ram + src, bytes);
+}
+
+static void preload_tex(CxSystem *s, u32 line, CxGxTex *t)
+{
+    u32 k;
+    (void)s;
+    for (k = 0; k < PRE_SLOTS; k++)
+    {
+        Preload *p = &s_pre[k];
+        if (p->line != line + 1) continue;
+        p->stamp = ++s_preStamp;
+        if (p->copy) t->tmem = line + 1;
+        else if (p->data && level_bytes(t->width, t->height, t->format) <= p->bytes)
+        {
+            t->data = p->data;
+            t->minFilter &= 4;
+        }
+        return;
+    }
 }
 
 static u8 x4(u32 v) { return (u8)(v * 17); }
@@ -413,13 +521,21 @@ static u64 hash_bytes(u64 h, const u8 *p, u32 n, u32 step)
 
 u32 g_cxTexQuickFull;
 int g_cxTexQuickFullForce = -1;
+u32 g_cxTexQuickFmt;
+int g_cxTexQuickFmtForce = -1;
+u32 g_cxTexInvalGen;
+
+int cx_gx_tex_quick_whole(const CxGxTex *t)
+{
+    return g_cxTexQuickFmt && ((g_cxTexQuickFmt >> (t->format & 31)) & 1) && level_bytes(t->width, t->height, t->format) <= g_cxTexQuickFull;
+}
 
 u64 cx_gx_tex_hash_quick(const CxGxTex *t, u32 lines)
 {
     u32 bytes = level_bytes(t->width, t->height, t->format), step;
     u64 h = 0xCBF29CE484222325ull ^ ((u64)t->format << 40) ^ ((u64)t->width << 20) ^ t->height;
     if (!lines) lines = 1;
-    step = bytes <= g_cxTexQuickFull ? 8 : bytes / lines;
+    step = bytes <= g_cxTexQuickFull && (!g_cxTexQuickFmt || ((g_cxTexQuickFmt >> (t->format & 31)) & 1)) ? 8 : bytes / lines;
     step = step <= 8 ? 8 : (step + 127) & ~127u;
     if (t->addr + bytes <= g_cxRamAlloc)
     {

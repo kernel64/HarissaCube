@@ -97,6 +97,7 @@ static void alpha_cmp(char *out, u32 func, const char *a, const char *ref)
 int g_cxPsDepthOut;
 extern int g_cxDepthCopyOld;
 int g_cxPsNoDepth;
+int g_cxPsIndFix = 1;
 int g_cxPsDepthViz;
 int g_cxPsBatchViz;
 
@@ -109,19 +110,21 @@ u32 cx_gx_copy_ps_source(u32 format, int intensity, int depth, int filter, int h
     s.overflow = 0;
     if (!size) return 0;
     put(&s, "sampler s0 : register(s0);\nfloat4 cF : register(c0);\nfloat4 cV : register(c1);\n"
-            "float4 main(float2 uv : TEXCOORD0) : COLOR0 {\n  float4 c = tex2D(s0, uv);\n");
+            "float4 S(float2 u) { return tex2D(s0, u)%s; }\n"
+            "float4 main(float2 uv : TEXCOORD0) : COLOR0 {\n  float4 c = S(uv);\n", depth == 2 ? ".argb" : "");
     if (half)
         put(&s, "  { float2 h = float2(0.5 / %u.0, 0.5 / %u.0);\n"
-                "    float4 t = floor(tex2D(s0, uv - h) * 255.0 + 0.5) + floor(tex2D(s0, uv + float2(h.x, -h.y)) * 255.0 + 0.5)"
-                " + floor(tex2D(s0, uv + float2(-h.x, h.y)) * 255.0 + 0.5) + floor(tex2D(s0, uv + h) * 255.0 + 0.5);\n"
+                "    float4 t = floor(S(uv - h) * 255.0 + 0.5) + floor(S(uv + float2(h.x, -h.y)) * 255.0 + 0.5)"
+                " + floor(S(uv + float2(-h.x, h.y)) * 255.0 + 0.5) + floor(S(uv + h) * 255.0 + 0.5);\n"
                 "    c = floor(t / 4.0) / 255.0; }\n", (u32)CX_EFB_W, (u32)CX_EFB_H);
     if (filter)
-        put(&s, "  float3 cp = tex2D(s0, float2(uv.x, max(uv.y - cV.z, cV.x))).rgb;\n"
-                "  float3 cn = tex2D(s0, float2(uv.x, min(uv.y + cV.z, cV.y))).rgb;\n"
+        put(&s, "  float3 cp = S(float2(uv.x, max(uv.y - cV.z, cV.x))).rgb;\n"
+                "  float3 cn = S(float2(uv.x, min(uv.y + cV.z, cV.y))).rgb;\n"
                 "  float3 f = floor((floor(cp * 255.0 + 0.5) * cF.x + floor(c.rgb * 255.0 + 0.5) * cF.y + floor(cn * 255.0 + 0.5) * cF.z) / 64.0);\n"
                 "  f = min(f - 512.0 * floor(f / 512.0), 255.0);\n"
                 "  if (cF.w > 0.0) f = floor(pow(f / 255.0, cF.w) * 255.0 + 0.5);\n"
                 "  c.rgb = f / 255.0;\n");
+    if (depth == 2) put(&s, "  c.a = 1.0;\n");
     if (intensity && format <= 3 && !depth)
         put(&s, "  c.rgb = (floor((dot(floor(saturate(c.rgb) * 255.0 + 0.5), float3(66.0, 129.0, 25.0)) + 128.0) / 256.0) + 16.0).xxx / 255.0;\n");
     if (format == 0 || format == 2 || format == 4 || format == 5)
@@ -256,6 +259,7 @@ u32 cx_gx_ps_source(const CxGxPipe *p, char *out, u32 size)
             put(&s, addPrev ? "  uv += tr + pc;\n" : "  uv += tr;\n");
         }
         put(&s, "  pc = uv;\n");
+        if (p->tevInd[i] && texOn && g_cxPsIndFix) put(&s, "  uv = (floor(uv * 128.0) + 0.5) / 128.0;\n");
         if (texOn)
         {
             for (k = 0; k < 4; k++)

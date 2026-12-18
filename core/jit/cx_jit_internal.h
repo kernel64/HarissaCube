@@ -30,8 +30,14 @@ struct CxJitBlock
     u32 nSeg;
     u32 fpAssumed;
     int vmPc;
+    CxJitBlock *vmNext;
     int vmListed;
     u32 segPhys[CX_JIT_MAX_SEG - 1], segInsns[CX_JIT_MAX_SEG - 1];
+    u32 codeSum;
+    u32 segPc[CX_JIT_MAX_SEG - 1];
+    u32 wordsAt;
+    int special;
+    int noRevive;
 };
 
 struct CxJitSegRef
@@ -66,13 +72,42 @@ int cx_jit_watch(CxJit *j, u32 pc, u32 index);
 extern u32 g_cxWatchPc;
 int cx_jit_hle_memcpy(CxJit *j, u32 pc, u32 index);
 int cx_jit_hle_sqrt(CxJit *j, u32 pc, u32 index);
+int cx_jit_hle_div2u(CxJit *j, u32 pc, u32 index);
+int cx_jit_hle_div2i(CxJit *j, u32 pc, u32 index);
+int cx_jit_hle_mod2u(CxJit *j, u32 pc, u32 index);
+int cx_jit_hle_mod2i(CxJit *j, u32 pc, u32 index);
 int cx_jit_hle_ndjudge(CxJit *j, u32 pc, u32 index);
+int cx_jit_hle_core2(CxJit *j, u32 pc, u32 index);
+int cx_jit_hle_split(CxJit *j, u32 pc, u32 index);
 int cx_jit_hle_skipfn(CxJit *j, u32 pc, u32 index);
+enum { CX_PHASE_MAX = 48 };
+int cx_jit_hle_phasemark(CxJit *j, u32 pc, u32 index);
+int cx_jit_phasemark_pc(u32 pc);
+extern u32 g_cxPhaseN;
 int cx_jit_hle_drawskip(CxJit *j, u32 pc, u32 index);
 const u32 *cx_jit_loop_simpyuv_words(u32 *count);
 int cx_jit_hle_loop_simpyuv(CxJit *j, u32 pc, u32 index);
 const u32 *cx_jit_loop_g4qskin_words(u32 *count);
 int cx_jit_hle_loop_g4qskin(CxJit *j, u32 pc, u32 index);
+const u32 *cx_jit_loop_mhemit_words(u32 *count);
+int cx_jit_hle_loop_mhemit(CxJit *j, u32 pc, u32 index);
+const u32 *cx_jit_loop_ggsbox_words(u32 *count);
+int cx_jit_hle_loop_ggsbox(CxJit *j, u32 pc, u32 index);
+const u32 *cx_jit_loop_mhskin_words(u32 *count);
+int cx_jit_hle_loop_mhskin(CxJit *j, u32 pc, u32 index);
+const u32 *cx_jit_loop_ggsquad_words(u32 *count);
+int cx_jit_hle_loop_ggsquad(CxJit *j, u32 pc, u32 index);
+const u32 *cx_jit_loop_g8syuv_words(u32 *count);
+int cx_jit_hle_loop_g8syuv(CxJit *j, u32 pc, u32 index);
+const u32 *cx_jit_loop_criyuv_words(u32 layout, u32 *count, u32 *head);
+int cx_jit_criyuv_match(const u8 *code, u32 layout);
+const u32 *cx_jit_loop_barnfind_words(int which, u32 *count);
+int cx_jit_hle_loop_barnfind(CxJit *j, u32 pc, u32 index);
+const u32 *cx_jit_loop_wrwater_words(int pass, u32 *count);
+int cx_jit_hle_loop_wrwater_v(CxJit *j, u32 pc, u32 index);
+int cx_jit_hle_loop_wrwater_h(CxJit *j, u32 pc, u32 index);
+int cx_jit_hle_loop_wrwater_d(CxJit *j, u32 pc, u32 index);
+int cx_jit_hle_loop_wrwater_i(CxJit *j, u32 pc, u32 index);
 int cx_jit_mutex_match(const u8 *code, u32 bytesLeft);
 int cx_jit_hle_oslock(CxJit *j, u32 pc, u32 index);
 int cx_jit_hle_osunlock(CxJit *j, u32 pc, u32 index);
@@ -108,6 +143,7 @@ enum { CX_JIT_LINK_DATA_WORDS = 6, CX_JIT_LINK_PC_R3 = 1 };
 const u32 *cx_jit_link_data(const CxJit *j, const u32 *site);
 int cx_jit_slow(CxJit *j);
 int cx_jit_fm_learned(const CxJit *j, u32 pc);
+int cx_jit_ck_site(const CxJit *j, u32 pc);
 int cx_jit_gather_flush(CxJit *j, u32 pc);
 void cx_jit_gather_drain(CxJit *j);
 int cx_jit_std_map(CxJit *j);
@@ -120,6 +156,8 @@ int cx_jit_guard_fail(CxJit *j, u32 pc);
 
 #define CX_JIT_IC_UNSET 0x7C031840u
 #define CX_JIT_IC_SET 0x7C030040u
+#define CX_JIT_IC_XORIS 0x6C600000u
+#define CX_JIT_IC_CMPLWI 0x28000000u
 
 u32 cx_jit_ctx(const CxJit *j, const struct CxGekko *c);
 

@@ -133,15 +133,21 @@ void cx_gekko_reset(CxGekko *c);
 
 void cx_gekko_run(CxGekko *c, u64 cycles);
 u32 cx_gekko_step(CxGekko *c);
+void cx_gekko_ic_keep(CxGekko *c, u32 pc);
+extern int g_cxIcKeepOff;
+extern u32 g_cxGameDead;
 int cx_fast_fpu_op(u32 inst);
 extern int g_cxFastKeepFlags;
 extern int g_cxYieldIdle;
 extern int g_cxDrawSkip, g_cxFrameSkip;
+extern const u32 *g_cxDrawFn;
+extern u32 g_cxDrawFnPc;
 extern int g_cxSearchNone, g_cxSearchNoneForce;
 extern int g_cxFastIgnoreEnables;
 extern const struct CxWaitLoop *g_cxWaitLoops;
 extern int g_cxWaitLoopForce;
 extern int g_cxYieldIdleForce;
+extern int g_cxIcbiLog;
 extern int g_cxFprf;
 int cx_interp_estimate(CxGekko *c, u32 inst, const double *in, double *out);
 enum { CX_SPR_FPRF_SHADOW = CX_SPR_XER };
@@ -182,15 +188,46 @@ extern const char *g_cxCallFile;
 void cx_callprof_before(CxGekko *c, u32 word);
 void cx_callprof_after(CxGekko *c);
 void cx_callprof_report(void);
+extern int g_cxJobTrace;
+void cx_jobtrace_init(const char *pcs, const char *out);
+void cx_jobtrace_before(CxGekko *c, u32 word);
+void cx_jobtrace_after(CxGekko *c);
+void cx_jobtrace_access(CxGekko *c, u32 phys, int size, int write);
+void cx_jobtrace_exception(CxGekko *c, u32 srr0);
+void cx_jobtrace_report(void);
+void cx_jobtrace_clear(void);
+extern int g_cxSpanProf;
+extern u64 g_cxSpanGx;
+void cx_spanprof_init(const char *out, u64 fromFrame, u64 frames);
+void cx_spanprof_vi(u64 frame);
+void cx_spanprof_before(CxGekko *c, u32 word);
+void cx_spanprof_after(CxGekko *c);
+void cx_spanprof_exception(CxGekko *c, u32 srr0);
+void cx_spanprof_report(void);
 u32 cx_gekko_read(CxGekko *c, u32 ea, int size);
 u64 cx_gekko_read64(CxGekko *c, u32 ea);
 void cx_gekko_write(CxGekko *c, u32 ea, u32 value, int size);
 void cx_gekko_write64(CxGekko *c, u32 ea, u64 value);
 
 void cx_gekko_program_exception(CxGekko *c, u32 cause);
+extern u32 g_cxExcStorm;
+extern u32 g_cxExcCount[32], g_cxExcPc[32];
 void cx_gekko_dsi(CxGekko *c, u32 ea, int write);
 extern u32 g_cxMmuUsed;
 extern u32 g_cxFmMb, g_cxFmAliasEnd, g_cxFmAlias;
+extern u32 g_cxFmFold;
+enum { CX_WIN_L1_FOLD = 0x04000000 };
+static inline u32 cx_fm_off(u32 ea)
+{
+    u32 o = ea & (0xFFFFFFFFu >> g_cxFmMb);
+    if (g_cxFmFold) o = (o & ~0x04000000u) | ((ea >> 3) & 0x04000000u);
+    return o;
+}
+static inline int cx_fm_aliases(u32 ea)
+{
+    u32 o = cx_fm_off(ea);
+    return o < g_cxFmAliasEnd || (g_cxFmFold && o - (u32)CX_WIN_L1_FOLD < 0x10000u);
+}
 enum { CX_VM_ENTRIES = 1u << 20 };
 extern u32 *g_cxVmTab;
 extern u32 g_cxVmReadOnly;

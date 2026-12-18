@@ -15,6 +15,9 @@ enum
     CX_L1_SIZE = 16 * 1024,
     CX_L1_HOST = CX_RAM_ALLOC,
     CX_L1_WINDOW = 128 * 1024,
+    CX_CARD_OFF = CX_RAM_ALLOC + 0x10000,
+    CX_CARD_PAGES = CX_RAM_ALLOC >> 12,
+    CX_CARD_CLEAN = 0xFFFF,
     CX_MMIO_BLOCKS = 64,
     CX_WIN_L1 = 0x20000000,
     CX_WIN_SIZE = 0x20010000,
@@ -26,6 +29,7 @@ extern int g_cxWii;
 extern u32 g_cxRamMask, g_cxRamAlloc;
 
 extern u8 *g_cxWindow;
+extern u8 *g_cxWindow2;
 extern u32 g_cxWindowPageKb;
 extern u32 g_cxWindowSize;
 void cx_bus_use_window(int on);
@@ -47,10 +51,21 @@ struct CxBus
     CxMmioBlock mmio[CX_MMIO_BLOCKS];
     CxMmioBlock efb;
     u32 unmapped;
+    u32 cardsOn;
     u16 *codeMap;
     void (*onCodeWrite)(void *ctx, u32 phys, u32 len);
     void *codeCtx;
 };
+
+static CX_INLINE void cx_bus_mark(CxBus *b, u32 phys, u32 len)
+{
+    if (b->cardsOn && len)
+    {
+        u32 p = (phys & CX_RAM_MASK) >> 12, last = ((phys & CX_RAM_MASK) + len - 1) >> 12;
+        if (last >= CX_CARD_PAGES) last = CX_CARD_PAGES - 1;
+        for (; p <= last; p++) *(volatile u16 *)(b->ram + CX_CARD_OFF + 2 * p) = 0;
+    }
+}
 
 extern CxMmioBlock g_cxWiiRegs;
 
@@ -83,8 +98,14 @@ static CX_INLINE u32 cx_bus_read(CxBus *b, u32 addr, int size)
     return cx_bus_read_io(b, addr, size);
 }
 
+enum { CX_CODE_SRC_OTHER, CX_CODE_SRC_ARAM, CX_CODE_SRC_DISC, CX_CODE_SRC_ICBI, CX_CODE_SRC_LCDMA, CX_CODE_SRC_ICFI,
+       CX_CODE_SRC_EXI, CX_CODE_SRC_STORE, CX_CODE_SRC_N };
+extern u32 g_cxCodeSrc;
 void cx_bus_code_written(CxBus *b, u32 phys, u32 len);
 extern int g_cxGpuFlush;
+extern u8 *g_cxBusMirror;
+extern u8 *g_cxBusMirrorBase;
+extern struct CxBus *g_cxBusMirrorOf;
 extern u64 g_cxGpuFlushLines;
 void cx_bus_host_flush(CxBus *b, u32 phys, u32 len);
 
@@ -98,6 +119,7 @@ static CX_INLINE void cx_bus_write(CxBus *b, u32 addr, u32 value, int size)
         if (size == 4) cx_store_be32(p, value);
         else if (size == 2) cx_store_be16(p, (u16)value);
         else p[0] = (u8)value;
+        if (b->cardsOn) *(volatile u16 *)(b->ram + CX_CARD_OFF + 2 * ((addr & CX_RAM_MASK) >> 12)) = 0;
         return;
     }
     cx_bus_write_io(b, addr, value, size);

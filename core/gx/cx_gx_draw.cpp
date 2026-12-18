@@ -463,6 +463,7 @@ int g_cxGxZTexEarly = 1;
 int g_cxGxZfCulled = 1;
 int g_cxGxLogDraws;
 int g_cxGxDropXfb;
+volatile u32 g_cxXfbDropped;
 float g_cxGxZFreezePix = 0.5f;
 static int s_zfSeen;
 static float s_zSlope[3];
@@ -2062,6 +2063,9 @@ static struct
     int check;
     u64 checked, mismatches;
 } s_vtx;
+void (*g_cxGxVtxLock)(void);
+void (*g_cxGxVtxUnlock)(void);
+int g_cxGxVtxNoReset;
 static u32 s_vtxGen;
 
 void cx_gx_vtxjit_init(void *mem, u32 size, void (*flush)(void *addr, u32 len), int check)
@@ -2236,6 +2240,7 @@ static VtxFn vj_compile(const Loader *l)
     if (!s_vtx.mem || l->stride > 60) return 0;
     if (s_vtx.used + 8192 > s_vtx.size)
     {
+        if (g_cxGxVtxNoReset) return 0;
         s_vtx.used = 0;
         s_vtx.count = 0;
         s_vtxGen++;
@@ -2473,6 +2478,7 @@ static VtxFn vj_compile2(const Loader *l)
     if (!s_vtx.mem || l->stride > 60 || l->n > 24) return 0;
     if (s_vtx.used + 8192 > s_vtx.size)
     {
+        if (g_cxGxVtxNoReset) return 0;
         s_vtx.used = 0;
         s_vtx.count = 0;
         s_vtxGen++;
@@ -2632,7 +2638,18 @@ static VtxFn vj_compile2(const Loader *l)
 }
 
 int g_cxGxVtxDump;
+static VtxFn vj_get_locked(const Loader *l);
 static VtxFn vj_get(const Loader *l)
+{
+    VtxFn fn;
+    if (!g_cxGxVtxLock) return vj_get_locked(l);
+    g_cxGxVtxLock();
+    fn = vj_get_locked(l);
+    g_cxGxVtxUnlock();
+    return fn;
+}
+
+static VtxFn vj_get_locked(const Loader *l)
 {
     u64 h;
     u32 i;
@@ -3182,6 +3199,88 @@ struct LdEntry
 static LdEntry s_ldCache[LD_CACHE];
 int g_cxGxLdCache = 1;
 
+int g_cxGxDecMerge;
+struct DecConv
+{
+    u32 out;
+    float add, mul;
+};
+static DecConv s_dc[56];
+static u32 s_dcN, s_ldSerial;
+static u32 s_decSerial = ~0u;
+static int s_decExact = -1, s_decFresh = 1;
+
+void cx_gx_dec_frame(void)
+{
+    s_decFresh = 1;
+    s_decExact = -1;
+}
+
+static void dec_apply(CxGx *gx, const Loader *ld, int exact)
+{
+    u32 e, r, n = 0;
+    int changed = 0;
+    s_dcN = 0;
+    if (exact || s_decFresh)
+    {
+        if (!exact) s_decFresh = 0;
+        if (!cx_same_words(gx->vsConst[CX_VS_DECODE], ld->dec, sizeof(ld->dec)))
+        {
+            memcpy(gx->vsConst[CX_VS_DECODE], ld->dec, sizeof(ld->dec));
+            gx->vsDirtyMisc |= 0x200;
+        }
+        return;
+    }
+    for (e = 0; e < 14; e++)
+    {
+        float *ca = gx->vsConst[CX_VS_DECODE + 2 * e], *cm = gx->vsConst[CX_VS_DECODE + 2 * e + 1];
+        if (cx_same_words(ca, ld->dec[e], sizeof(ld->dec[e]))) continue;
+        for (r = 0; r < 4; r++)
+        {
+            float la = ld->dec[e][0][r], lm = ld->dec[e][1][r];
+            if (la == ca[r] && lm == cm[r]) continue;
+            if (ca[r] != 0.0f || cm[r] != 1.0f)
+            {
+                ca[r] = 0.0f;
+                cm[r] = 1.0f;
+                changed = 1;
+            }
+            if (la != 0.0f || lm != 1.0f)
+            {
+                s_dc[n].out = e * 4 + r;
+                s_dc[n].add = la;
+                s_dc[n].mul = lm;
+                n++;
+            }
+        }
+    }
+    s_dcN = n;
+    if (changed) gx->vsDirtyMisc |= 0x200;
+}
+
+static void dec_convert(float *v, u32 n, u32 stride)
+{
+    u32 i, k, nc = s_dcN;
+    if (nc == 2)
+    {
+        u32 o0 = s_dc[0].out, o1 = s_dc[1].out;
+        float a0 = s_dc[0].add, m0 = s_dc[0].mul, a1 = s_dc[1].add, m1 = s_dc[1].mul;
+        for (i = 0; i < n; i++, v += stride)
+        {
+            float x0 = v[o0], x1 = v[o1];
+            v[o0] = (x0 + a0) * m0;
+            v[o1] = (x1 + a1) * m1;
+        }
+        return;
+    }
+    for (i = 0; i < n; i++, v += stride)
+        for (k = 0; k < nc; k++)
+        {
+            u32 o = s_dc[k].out;
+            v[o] = (v[o] + s_dc[k].add) * s_dc[k].mul;
+        }
+}
+
 static CX_INLINE void hw_draw_vs(CxSystem *s, CxGxPipe *pipe, u32 prim, u32 vat, const u8 *data, u32 n)
 {
     static CxGxVsKey key;
@@ -3291,11 +3390,7 @@ static CX_INLINE void hw_draw_vs(CxSystem *s, CxGxPipe *pipe, u32 prim, u32 vat,
         }
         ldp = &le->l;
         loaderFn = le->fn;
-        if (!cx_same_words(gx->vsConst[CX_VS_DECODE], ldp->dec, sizeof(ldp->dec)))
-        {
-            memcpy(gx->vsConst[CX_VS_DECODE], ldp->dec, sizeof(ldp->dec));
-            gx->vsDirtyMisc |= 0x200;
-        }
+        s_ldSerial++;
         ldLo = s->gpu.vcdLo;
         ldHi = s->gpu.vcdHi;
         ldA = s->gpu.vat[vat][0];
@@ -3305,6 +3400,16 @@ static CX_INLINE void hw_draw_vs(CxSystem *s, CxGxPipe *pipe, u32 prim, u32 vat,
         ldMatB = gx->xf[XF_MATIDX_B];
         ldVat = vat;
         ldInputs = key.inputs;
+    }
+    if (!s_pre)
+    {
+        int exact = !g_cxGxDecMerge || s_replay || s_cap.on || prim >= 5 || mixed || g_cxGxFetch || g_cxGxVCache || s_vtx.check;
+        if (s_decSerial != s_ldSerial || s_decExact != exact)
+        {
+            dec_apply(gx, ldp, exact);
+            s_decSerial = s_ldSerial;
+            s_decExact = exact;
+        }
     }
     {
         int qmixed = prim >= 5 && g_cxGxQuadsVs >= 2 && (prim == 7 || g_cxGxQuadsVs >= 3) && g_cxDlcMixed;
@@ -3421,6 +3526,7 @@ static CX_INLINE void hw_draw_vs(CxSystem *s, CxGxPipe *pipe, u32 prim, u32 vat,
         {
             u64 tc = 0;
             loaderFn(data, n, (u32 *)s_vsVtx, s->bus.ram, s->gpu.cpRegs);
+            if (s_dcN) dec_convert(s_vsVtx, n, stride);
             if (tp0) tc = DCLK();
             cx_copy(dst, s_vsVtx, n * stride * 4);
             if (tp0)
@@ -3432,6 +3538,7 @@ static CX_INLINE void hw_draw_vs(CxSystem *s, CxGxPipe *pipe, u32 prim, u32 vat,
         else if (loaderFn)
         {
             loaderFn(data, n, (u32 *)dst, s->bus.ram, s->gpu.cpRegs);
+            if (s_dcN) dec_convert(dst, n, stride);
             if (s_vtx.check)
             {
                 static float *ref;
@@ -3461,6 +3568,7 @@ static CX_INLINE void hw_draw_vs(CxSystem *s, CxGxPipe *pipe, u32 prim, u32 vat,
         else
         {
             run_loader(s, ldp, data, n, dst);
+            if (s_dcN) dec_convert(dst, n, stride);
             g_cxGxInterpDraws++;
         }
         if (vcStore) vcache_put(vck, n * stride, dst);
@@ -3556,6 +3664,7 @@ void cx_gx_vtx_decode(CxSystem *s, const float *dec)
         memcpy(gx->vsConst[CX_VS_DECODE], dec, 14 * 2 * 4 * 4);
         gx->vsDirtyMisc |= 0x200;
     }
+    s_decExact = -1;
 }
 
 static Loader s_cvLoader;

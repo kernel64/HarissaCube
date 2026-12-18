@@ -62,6 +62,8 @@ struct CxPadMap
     int deadzone;
     int range;
     int invert;
+    int ptrAbs;
+    int tilt;
 };
 
 void cx_padmap_default(CxPadMap *m);
@@ -98,6 +100,8 @@ struct CxWiiInput
     u8 nx, ny;
     u8 lx, ly, rx, ry;
     u8 lt, rt;
+    u8 ptrAbs;
+    s16 tx, ty;
 };
 
 void cx_wiimap_default(CxPadMap *m, int sideways);

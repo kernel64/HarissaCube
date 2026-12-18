@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "../system/cx_hle_thp.h"
 #include "../system/cx_profile.h"
+#include "../system/cx_split.h"
 #include "cx_hw.h"
 
 #include <stdio.h>
@@ -154,6 +155,7 @@ int cx_system_init(CxSystem *s)
 
 void cx_system_free(CxSystem *s)
 {
+    cx_di_discs_free(s);
     cx_disc_close(s->disc);
     s->disc = NULL;
     free(s->dsp.aram);
@@ -297,25 +299,45 @@ int cx_di_read_to_ram(CxSystem *s, u64 discOffset, u32 ramAddr, u32 len)
 {
     u32 phys = ramAddr & 0x01FFFFFF;
     if (!s->disc || phys + len > CX_RAM_ALLOC) return -1;
+    g_cxCodeSrc = CX_CODE_SRC_DISC;
     cx_bus_code_written(&s->bus, phys, len);
-    return cx_disc_read(s->disc, discOffset, s->bus.ram + phys, len);
+    g_cxCodeSrc = 0;
+    {
+        int r = cx_disc_read(s->disc, discOffset, s->bus.ram + phys, len);
+        cx_bus_mark(&s->bus, phys, len);
+        if (g_cxSplitOn) cx_split_bulk(s, phys, len);
+        return r;
+    }
 }
 
 static void w32(CxSystem *s, u32 addr, u32 v) { cx_store_be32(cx_ram(s, addr), v); }
 
-static void apply_profile(CxSystem *s)
+static void apply_profile(CxSystem *s, u32 rev)
 {
-    g_cxFprf = cx_game_profile(s->gameId)->fprf;
-    g_cxBboxEnable = g_cxBboxForce >= 0 ? g_cxBboxForce : cx_game_profile(s->gameId)->bbox;
+    u32 db = cx_dolphin_db(s->gameId, rev, g_cxDbPatches, sizeof(g_cxDbPatches) / sizeof(g_cxDbPatches[0]), &g_cxDbPatchCount);
+    if (g_cxPatchesOff) g_cxDbPatchCount = 0;
+    if (db || g_cxDbPatchCount)
+        CX_INFO("[db] Dolphin's game database for %.6s (revision %u): %s%s%u patch lists; notes:%s%s%s%s%s%s", s->gameId, rev,
+                db & CX_DOLPHIN_FPRF ? "FPRF kept, " : "", db & CX_DOLPHIN_BBOX ? "bounding box on, " : "", g_cxDbPatchCount,
+                db & CX_DOLPHIN_XFB_RAM ? " XFB in RAM" : "", db & CX_DOLPHIN_EFB_RAM ? " EFB copies in RAM" : "",
+                db & CX_DOLPHIN_MMU ? " MMU" : "", db & CX_DOLPHIN_DSP_LLE ? " DSP low level" : "",
+                db & CX_DOLPHIN_SINGLE_CORE ? " single core" : "", db & CX_DOLPHIN_FP_EXACT ? " exact FP" : "");
+    g_cxDolphinFlags = db;
+    g_cxFprf = cx_game_profile(s->gameId)->fprf || (db & CX_DOLPHIN_FPRF);
+    g_cxBboxEnable = g_cxBboxForce >= 0 ? g_cxBboxForce : cx_game_profile(s->gameId)->bbox || (db & CX_DOLPHIN_BBOX);
     g_cxTexQuickFull = g_cxTexQuickFullForce >= 0 ? (u32)g_cxTexQuickFullForce << 10 : (u32)cx_game_profile(s->gameId)->texFullKb << 10;
+    g_cxTexQuickFmt = g_cxTexQuickFmtForce >= 0 ? (u32)g_cxTexQuickFmtForce : cx_game_profile(s->gameId)->texFullFmt;
     g_cxBboxActive = 0;
     g_cxYieldIdle = g_cxYieldIdleForce >= 0 ? g_cxYieldIdleForce : cx_game_profile(s->gameId)->yieldIdle;
     g_cxPeSync = g_cxPeSyncForce >= 0 ? g_cxPeSyncForce : cx_game_profile(s->gameId)->peSync;
     g_cxSearchNone = g_cxSearchNoneForce >= 0 ? g_cxSearchNoneForce : cx_game_profile(s->gameId)->searchNone;
     g_cxDrawSkip = cx_game_profile(s->gameId)->drawSkip;
+    g_cxDrawFn = cx_game_profile(s->gameId)->drawFn;
     g_cxFrameSkip = 0;
     g_cxWaitLoops = g_cxWaitLoopForce == 0 ? NULL : cx_game_profile(s->gameId)->wait;
     g_cxGpuLatencyGame = g_cxGpuLatencyForce ? 0 : (u32)cx_game_profile(s->gameId)->gpuLatency;
+    g_cxPatches = g_cxPatchesOff ? NULL : cx_game_profile(s->gameId)->patches;
+    g_cxPatchSeen = 0;
 }
 
 int cx_system_boot_disc(CxSystem *s, CxDisc *disc)
@@ -338,7 +360,7 @@ int cx_system_boot_disc(CxSystem *s, CxDisc *disc)
         int r = cx_wii_boot(s, disc);
         if (!r)
         {
-            apply_profile(s);
+            apply_profile(s, s->bus.ram[7]);
             cx_thp_find(s);
             if (g_cxThpPc) CX_INFO("[boot] THPVideoDecode at %08X: movies decoded natively", g_cxThpPc);
         }
@@ -351,7 +373,7 @@ int cx_system_boot_disc(CxSystem *s, CxDisc *disc)
         return -1;
     }
     memcpy(s->gameId, h.id, 7);
-    apply_profile(s);
+    apply_profile(s, h.version);
     if (s->jit) cx_jit_reset(s->jit);
     s->ntsc = strchr("PDFSIUXY", h.id[3]) == NULL;
     cx_system_reset_hardware(s);

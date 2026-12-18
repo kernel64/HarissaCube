@@ -35,29 +35,38 @@ covers when the console has a network connection.
 
 ### Game formats
 
+All formats work for GameCube and Wii games: no need to convert your games.
+
 | Format | Notes |
 |---|---|
-| `.rvz` | Dolphin's compressed format (zstd or stored), GameCube and Wii. The best choice. |
-| `.iso`, `.gcm` | Plain GameCube disc images (less tested than `.rvz`). |
-| `.ciso`, `.gcz` | Compressed GameCube images (not tested on real images yet). |
-| `.zip` | One GameCube image per archive; unzipped once, next to the zip, on the first start. |
-
-Wii games must be `.rvz` (WIA and other Wii formats are not read yet).
+| `.rvz` | Dolphin's compressed format. Small files and fast to read: the best choice. |
+| `.iso`, `.gcm` | Plain disc images. |
+| `.wbfs` | The Wii format of USB loaders, also split (`.wbfs` + `.wbf1`, `.wbf2`...). |
+| `.ciso`, `.gcz` | Compressed disc images. |
+| `.wia` | wit's format. Works, but loads are slower: LZMA about like a real Wii drive, bzip2 about half that. `.rvz` is better. |
+| `.zip` | One disc image per archive (any format above, any size); unzipped once, next to the zip, on the first start. |
 
 The Xbox 360's hard disk (FAT-X) does not take files over 4 GB, nor names over 42 characters or
-with commas. For a bigger image (a dual-layer Wii disc), split it: the first 4,000,000,000 bytes
-in `Name.rvz`, the rest in `Name.rvz.1` next to it; HarissaCube reads them as one file.
+with commas. For a bigger image (a Wii disc in `.iso`), split it: the first part in `Name.iso`,
+the rest in `Name.iso.1` next to it (`Name.rvz` + `Name.rvz.1` for an RVZ); HarissaCube reads them
+as one file. A `.zip` holding a bigger image is split this way by itself when unzipped.
 
 ## Controls
 
-**Game list**: A play, Y settings, X about, LT / RT previous / next letter, B add or remove a
-favourite (favourites are listed first), RB check the disc image, BACK quit to the dashboard.
+**Game list**: A play, Y settings, X about, LT / RT previous / next letter, LB show all games,
+GameCube games or Wii games, B add or remove a favourite (favourites are listed first), RB check
+the disc image, BACK quit to the dashboard. **Settings > Games list view** shows the games as
+covers or as a list.
+
+**Games on several discs** (Resident Evil 4, Metal Gear Solid...) are one entry in the list. The
+disc changes by itself when the game asks for the other one; **Change disc** in the emulator
+menu does it by hand.
 
 **In game**:
 
 | Buttons | Action |
 |---|---|
-| BACK | Emulator menu (resume, save / load state, state slot, settings, reset, back to the list, quit) |
+| BACK | Emulator menu (resume, save / load state, state slot, settings, change disc, reset, back to the list, quit) |
 | BACK + RB | Save state in the current slot |
 | BACK + LB | Load state from the current slot |
 | BACK + D-pad | Change the save state slot |
@@ -75,7 +84,12 @@ The Xbox controller plays a **Wii Remote**:
 - The remote is held **sideways** by default (as for New Super Mario Bros. Wii); **upright** is in
   **Settings > Controls**. Games that use the Wii MotionPlus (Skyward Sword, Wii Sports Resort)
   hold it upright.
-- The **pointer** is moved with a stick; a shake button shakes the remote.
+- The **pointer** is moved with a stick; a shake button shakes the remote. **Pointer mode**:
+  Relative (the stick moves the pointer) or Absolute (the pointer sits where the stick points and
+  goes back to the middle when the stick is let go);
+  **Invert** turns its axes around.
+- **Tilt**: a stick can tilt the remote (Off, Right stick or Left stick), for the tilting
+  platforms of New Super Mario Bros. Wii.
 - **Extensions**: the Nunchuk and the Classic Controller are emulated. **Auto** plugs in what each
   game needs (the Nunchuk for Super Mario Galaxy 2, for example); it can be changed in
   **Settings > Controls**.
@@ -93,8 +107,11 @@ From the game list (Y) and from the in-game menu:
 - **30 FPS mode**: for the games that have such a mode (Mario Kart: Double Dash!!, Mario Kart Wii),
   the game's own 30 FPS mode: steadier on the heaviest courses.
 - **Controls**: see above.
-- **CPU** (recompiler or interpreter, at the next start), **audio margin**, **Show FPS** (off, FPS,
-  or a panel with speed, CPU, RAM and resolution), **language**, **box art downloads**.
+- **CPU** (recompiler or interpreter, at the next start), **CPU clock** (Auto, or 100% down to
+  30%: a lower clock can make a slow game keep its pace), **Render frame skip** (Off, Auto or 1/2:
+  for games whose graphics are the slow part), **Disc speed** (Fast, or Accurate: loading times as
+  on a real console), **audio margin**, **Show FPS** (off, FPS, or a panel with speed, CPU, RAM and
+  resolution), **Log** (Full, Errors only or Off), **language**, **box art downloads**.
 - Settings are kept with **Save for all games** (or **Save for this game only** from the in-game
   menu).
 
@@ -120,7 +137,7 @@ When a newer release is out on GitHub, the game list says so. Download it from t
 | `nand\` | The Wii system memory: Wii game saves and settings |
 | `art\` | Box art cache |
 | `cache\` | Compiled shaders and other data that make the next start faster |
-| `harissacube.log` | Log of the last session (attach it to bug reports) |
+| `harissacube.log` | Log of the last session, when **Settings > Log** is on (attach it to bug reports) |
 
 ## Compatibility
 
@@ -129,7 +146,7 @@ When a newer release is out on GitHub, the game list says so. Download it from t
 ## Known issues
 
 - Many 3D games run below full speed in their heaviest scenes (F-Zero GX's races, Mario Golf,
-  Star Wars Rogue Leader, Donkey Kong Country Returns' island map, Xenoblade's battles).
+  Star Wars Rogue Leader, Super Mario Galaxy 2, Mario Kart Wii's races, Xenoblade's battles).
 - The first time a scene is shown, its shaders are compiled: pictures can be missing or stutter
   for a moment, then the shaders are kept for the next time.
 - When a game reaches new areas, its code is translated for the Xbox 360: a short slowdown, the
@@ -143,7 +160,8 @@ Please open an issue on <https://github.com/kernel64/HarissaCube/issues> with:
 
 - the game, its region and its format (`.rvz`, `.iso`...);
 - what happens and where (a photo or a video helps a lot);
-- the `harissacube.log` file from the emulator folder, taken right after the problem.
+- the `harissacube.log` file from the emulator folder, taken right after the problem (turn
+  **Settings > Log** to Full first: no log is written by default).
 
 A save state (BACK + RB) made just before the problem is very welcome too.
 

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mohamed Aymen
 // SPDX-License-Identifier: GPL-2.0-only
 #include "cx_hw.h"
+#include "../system/cx_split.h"
 
 #include <string.h>
 
@@ -165,7 +166,7 @@ static void transfer(CxSystem *s, int ch)
             if (rw != 1) c->imm = out;
         }
         else if (rw == 0 || rw == 1)
-            cx_memcard_dma(s, ch, c->dmaAddr & 0x01FFFFE0, c->dmaLen & ~31u, rw == 1);
+            cx_memcard_dma(s, ch, c->dmaAddr & (g_cxWii ? 0x1FFFFFE0u : 0x01FFFFE0u), c->dmaLen & ~31u, rw == 1);
         c->control &= ~CR_TSTART;
         return;
     }
@@ -182,14 +183,21 @@ static void transfer(CxSystem *s, int ch)
     }
     else
     {
-        u32 i, addr = c->dmaAddr & 0x01FFFFE0, len = c->dmaLen & ~31u;
-        if (rw == 0) cx_bus_code_written(&s->bus, addr, len);
+        u32 i, addr = c->dmaAddr & (g_cxWii ? 0x1FFFFFE0u : 0x01FFFFE0u), len = c->dmaLen & ~31u;
+        if (rw == 0)
+        {
+            g_cxCodeSrc = CX_CODE_SRC_EXI;
+            cx_bus_code_written(&s->bus, addr, len);
+            g_cxCodeSrc = 0;
+        }
         for (i = 0; i < len; i++)
         {
             u8 *p = cx_ram(s, addr + i);
             if (rw == 0) *p = ipl ? ipl_byte(s, 0) : 0;
             else if (ipl) ipl_byte(s, *p);
         }
+        if (rw == 0) cx_bus_mark(&s->bus, addr, len);
+        if (rw == 0 && g_cxSplitOn) cx_split_bulk(s, addr, len);
     }
     c->control &= ~CR_TSTART;
     c->status |= ST_TCINT;

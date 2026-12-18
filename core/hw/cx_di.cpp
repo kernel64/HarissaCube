@@ -6,6 +6,9 @@
 #include <string.h>
 
 #include "../common/cx_log.h"
+#include "../jit/cx_jit.h"
+#include "../disc/cx_disc.h"
+#include "cx_dvd_model.h"
 
 enum
 {
@@ -15,7 +18,8 @@ enum
     CR_TSTART = 1u << 0
 };
 
-enum { DRIVE_READY = 0, DRIVE_READY_NO_READS = 1, DRIVE_MOTOR_STOPPED = 5, DRIVE_ID_NOT_READ = 6 };
+enum { DRIVE_READY = 0, DRIVE_READY_NO_READS = 1, DRIVE_COVER_OPENED = 2, DRIVE_DISC_CHANGED = 3, DRIVE_MOTOR_STOPPED = 5,
+       DRIVE_ID_NOT_READ = 6 };
 
 #define US ((u32)(cx_hz() / 1000000))
 
@@ -27,22 +31,182 @@ static void update_interrupts(CxSystem *s)
     cx_pi_set_interrupt(s, CX_INT_DI, on);
 }
 
+CxDiscStat g_cxDiscStat;
+static int s_readInFlight;
+
 void cx_di_reset(CxSystem *s)
 {
     CxDI *d = &s->di;
     memset(d, 0, sizeof(*d));
+    s_readInFlight = 0;
+    memset(&g_cxDiscStat, 0, sizeof(g_cxDiscStat));
+    g_cxDiscHostTicks = g_cxDiscHostBytes = g_cxDiscHostCalls = 0;
     d->cvr = 0;
     d->cfg = 1;
     d->driveState = DRIVE_ID_NOT_READ;
+    cx_dvd_model_reset();
 }
+
+int g_cxDiLog;
 
 static int read_ok(CxSystem *s)
 {
     CxDI *d = &s->di;
     if (!s->disc) { d->error = 0x023A00; return 0; }
+    if (d->driveState == DRIVE_DISC_CHANGED) { d->error = 0x062800; return 0; }
     if (d->driveState == DRIVE_MOTOR_STOPPED) { d->error = 0x020400; return 0; }
     if (d->driveState == DRIVE_ID_NOT_READ) { d->error = 0x020401; return 0; }
     return 1;
+}
+
+int g_cxDiscAuto = 1;
+static char s_discPath[CX_DISC_MAX][160];
+static CxDisc *s_discOpen[CX_DISC_MAX];
+static int s_discCount, s_discIndex;
+static int s_stage;
+static int s_stageTarget;
+static u64 s_stageAt;
+
+static void cover_event(CxSystem *s, int open)
+{
+    CxDI *d = &s->di;
+    d->cvr = (d->cvr & ~CVR_CVR) | (open ? CVR_CVR : 0) | CVR_INT;
+    update_interrupts(s);
+}
+
+static void reset_drive(CxSystem *s, int spinup)
+{
+    CxDI *d = &s->di;
+    d->stream = 0;
+    d->stopAtTrackEnd = 0;
+    d->audioPos = d->curStart = d->nextStart = 0;
+    d->curLength = d->nextLength = 0;
+    d->dtkEnabled = 0;
+    d->driveState = !s->disc ? DRIVE_COVER_OPENED : spinup ? DRIVE_ID_NOT_READ : DRIVE_DISC_CHANGED;
+    d->error = 0;
+}
+
+static CxDisc *disc_at(int index)
+{
+    char err[128];
+    if (index < 0 || index >= s_discCount) return NULL;
+    if (!s_discOpen[index])
+    {
+        s_discOpen[index] = cx_disc_open(s_discPath[index], err, sizeof(err));
+        if (!s_discOpen[index]) CX_ERROR("[di] disc %d: %s: %s", index + 1, s_discPath[index], err);
+    }
+    return s_discOpen[index];
+}
+
+void cx_di_discs_free(CxSystem *s)
+{
+    int k;
+    for (k = 0; k < CX_DISC_MAX; k++)
+    {
+        if (s_discOpen[k] && s_discOpen[k] != s->disc) cx_disc_close(s_discOpen[k]);
+        s_discOpen[k] = NULL;
+    }
+    s_discCount = s_discIndex = s_stage = 0;
+}
+
+void cx_di_set_discs(CxSystem *s, const char *const *paths, int count, int current, CxDisc *booted)
+{
+    int k;
+    cx_di_discs_free(s);
+    if (count <= 1 || count > CX_DISC_MAX || current < 0 || current >= count) return;
+    for (k = 0; k < count; k++)
+    {
+        strncpy(s_discPath[k], paths[k], sizeof(s_discPath[k]) - 1);
+        s_discPath[k][sizeof(s_discPath[k]) - 1] = 0;
+    }
+    s_discCount = count;
+    s_discIndex = current;
+    s_discOpen[current] = booted;
+    CX_INFO("[di] a game on %d discs: disc %d in the drive%s", count, current + 1, g_cxDiscAuto ? ", changed by itself when the game asks" : "");
+}
+
+int cx_di_disc_count(void) { return s_discCount; }
+int cx_di_disc_index(void) { return s_stage == 1 ? s_stageTarget : s_discIndex; }
+
+int cx_di_change_disc(CxSystem *s, int index)
+{
+    if (s_discCount < 2 || s_stage == 1) return -1;
+    if (index < 0) index = (s_discIndex + 1) % s_discCount;
+    if (index >= s_discCount || !disc_at(index)) return -1;
+    CX_INFO("[di] disc change: disc %d out, disc %d in one second", s_discIndex + 1, index + 1);
+    s->disc = NULL;
+    reset_drive(s, 0);
+    cover_event(s, 1);
+    s_stage = 1;
+    s_stageTarget = index;
+    s_stageAt = s->cpu.cycles + cx_hz();
+    return 0;
+}
+
+int cx_di_put_disc(CxSystem *s, int index)
+{
+    CxDisc *d = disc_at(index);
+    if (!d) return -1;
+    s->disc = d;
+    s_discIndex = index;
+    s_stage = 0;
+    if (s->di.cvr & CVR_CVR)
+    {
+        reset_drive(s, 0);
+        cover_event(s, 0);
+    }
+    return 0;
+}
+
+void cx_di_tick(CxSystem *s)
+{
+    if (!s_stage || s->cpu.cycles < s_stageAt) return;
+    if (s_stage == 3)
+    {
+        s_stage = 0;
+        cx_di_change_disc(s, -1);
+        return;
+    }
+    s_stage = 0;
+    s->disc = s_discOpen[s_stageTarget];
+    s_discIndex = s_stageTarget;
+    reset_drive(s, 0);
+    cover_event(s, 0);
+    CX_INFO("[di] disc %d in the drive", s_discIndex + 1);
+}
+
+void cx_di_pi_reset(CxSystem *s)
+{
+    if (s_discCount > 1) reset_drive(s, 1);
+}
+
+static u64 skipped_cycles(CxSystem *s)
+{
+    const CxJit *j = s->jit;
+    if (!j) return 0;
+    return j->stats.idleCycles + j->stats.pollCycles + j->stats.waitCycles + j->stats.yieldCycles;
+}
+
+void cx_discstat_begin(CxSystem *s, u32 bytes)
+{
+    CxDiscStat *st = &g_cxDiscStat;
+    st->reads++;
+    st->bytes += bytes;
+    if (st->active++ == 0)
+    {
+        st->start = s->cpu.cycles;
+        st->snap = skipped_cycles(s);
+    }
+}
+
+void cx_discstat_end(CxSystem *s)
+{
+    CxDiscStat *st = &g_cxDiscStat;
+    u64 sk;
+    if (st->active <= 0 || --st->active) return;
+    sk = skipped_cycles(s);
+    if (s->cpu.cycles >= st->start) st->flight += s->cpu.cycles - st->start;
+    if (sk >= st->snap) st->idle += sk - st->snap;
 }
 
 static void finish_in(CxSystem *s, u32 interruptBit, u64 cycles)
@@ -56,8 +220,15 @@ static void execute(CxSystem *s)
     CxDI *d = &s->di;
     u32 op = d->cmd[0] >> 24, interrupt = SR_TCINT;
     u64 delay = 300 * US;
-    CX_DEBUG("[di] command %08X %08X %08X -> %08X, %u bytes (pc %08X)", d->cmd[0], d->cmd[1], d->cmd[2], d->mar,
-             d->length, s->cpu.pc);
+    if (g_cxDiLog > 0)
+    {
+        g_cxDiLog--;
+        CX_INFO("[di] command %08X %08X %08X -> %08X, %u bytes (pc %08X, lr %08X)", d->cmd[0], d->cmd[1], d->cmd[2],
+                d->mar, d->length, s->cpu.pc, s->cpu.lr);
+    }
+    else
+        CX_DEBUG("[di] command %08X %08X %08X -> %08X, %u bytes (pc %08X)", d->cmd[0], d->cmd[1], d->cmd[2], d->mar,
+                 d->length, s->cpu.pc);
     if (op != 0xE0) d->error = 0;
     switch (op)
     {
@@ -91,7 +262,13 @@ static void execute(CxSystem *s)
             break;
         }
         d->reads++;
-        delay = 600 * US + (u64)len * cx_hz() / (3 * 1024 * 1024);
+        if (g_cxDiscSpeed) delay = cx_dvd_model_read(s->cpu.cycles, cx_hz(), off, len, 0, 0);
+        else delay = 600 * US + (u64)len * cx_hz() / (3 * 1024 * 1024);
+        if (!s_readInFlight)
+        {
+            s_readInFlight = 1;
+            cx_discstat_begin(s, len);
+        }
         break;
     }
     case 0xAB:
@@ -153,7 +330,14 @@ static void execute(CxSystem *s)
         }
         break;
     case 0xE3:
-        d->driveState = DRIVE_MOTOR_STOPPED;
+        if (d->driveState == DRIVE_READY || d->driveState == DRIVE_READY_NO_READS || d->driveState == DRIVE_ID_NOT_READ)
+            d->driveState = DRIVE_MOTOR_STOPPED;
+        if (g_cxDiscAuto && s_discCount > 1 && !s_stage)
+        {
+            CX_INFO("[di] the drive's motor stopped: changing discs by itself");
+            s_stage = 3;
+            s_stageAt = s->cpu.cycles + cx_hz() / 2;
+        }
         break;
     case 0xE4:
         if (!read_ok(s)) interrupt = SR_DEINT;
@@ -175,6 +359,11 @@ static void execute(CxSystem *s)
 void cx_di_event(CxSystem *s)
 {
     CxDI *d = &s->di;
+    if (s_readInFlight)
+    {
+        s_readInFlight = 0;
+        cx_discstat_end(s);
+    }
     if (!d->pendingInt) return;
     if (d->pendingInt == SR_TCINT)
     {

@@ -62,12 +62,14 @@ static void write_words(CxSystem *s, u32 addr, const u16 *in, u32 n)
 {
     u32 i;
     for (i = 0; i < n; i++) cx_store_be16(cx_ram(s, addr + 2 * i), in[i]);
+    cx_bus_mark(&s->bus, addr, 2 * n);
 }
 
 static void upload(CxSystem *s, u32 addr, const int *buf)
 {
     u32 i;
     for (i = 0; i < FRAME; i++) cx_store_be32(cx_ram(s, addr + 4 * i), (u32)buf[i]);
+    cx_bus_mark(&s->bus, addr, FRAME * 4);
 }
 
 static void read_pb(CxSystem *s, u32 addr, u16 *pb)

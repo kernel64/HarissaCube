@@ -21,6 +21,7 @@ u32 g_cxThpPc, g_cxThpOldPc;
 CxSystem *g_cxThpSys;
 int g_cxThpOn = 1;
 int g_cxThpStaged = 1;
+int g_cxThpSplitNoSync = 1;
 
 void cx_thp_find(CxSystem *s)
 {
@@ -515,7 +516,11 @@ int cx_thp_decode(CxSystem *s, u32 file, u32 tileY, u32 tileU, u32 tileV)
     u = guest_ptr(s, tileU, w * h / 4);
     v = guest_ptr(s, tileV, w * h / 4);
     if (!y || !u || !v) return -1;
-    return decode_frame(s, file, y, u, v, &w, &h, 0) ? -1 : 0;
+    if (decode_frame(s, file, y, u, v, &w, &h, 0)) return -1;
+    cx_bus_mark(&s->bus, tileY & 0x3FFFFFFFu, w * h);
+    cx_bus_mark(&s->bus, tileU & 0x3FFFFFFFu, w * h / 4);
+    cx_bus_mark(&s->bus, tileV & 0x3FFFFFFFu, w * h / 4);
+    return 0;
 }
 
 static u8 *s_chk;
@@ -738,6 +743,7 @@ static int thp_run(CxSystem *s, u32 file, u32 ty, u32 tu, u32 tv, int old)
 {
     CxGekko *c = &s->cpu;
     u32 w, h;
+    int staged;
     if (g_cxThpCheck)
     {
         u32 n;
@@ -755,12 +761,14 @@ static int thp_run(CxSystem *s, u32 file, u32 ty, u32 tu, u32 tv, int old)
         s_chkOld = old;
         return 0;
     }
-    if (s->gpu.ring && g_cxThpStaged ? thp_staged(s, file, ty, tu, tv) : (cx_gpu_ring_sync(s), cx_thp_decode(s, file, ty, tu, tv)))
+    staged = s->gpu.ring && g_cxThpStaged && !s->bus.cardsOn;
+    if (!staged && !(s->bus.cardsOn && g_cxThpSplitNoSync)) cx_gpu_ring_sync(s);
+    if (staged ? thp_staged(s, file, ty, tu, tv) : cx_thp_decode(s, file, ty, tu, tv))
     {
         g_cxThpStats.fallbacks++;
         return 0;
     }
-    if (!(s->gpu.ring && g_cxThpStaged)) g_cxTexWriteGen++;
+    if (!staged) g_cxTexWriteGen++;
     g_cxThpStats.decoded++;
     if (old)
     {
@@ -768,6 +776,7 @@ static int thp_run(CxSystem *s, u32 file, u32 ty, u32 tu, u32 tv, int old)
         cx_store_be32(wk + 0x8F0, ty);
         cx_store_be32(wk + 0x8F4, tu);
         cx_store_be32(wk + 0x8F8, tv);
+        cx_bus_mark(&s->bus, (c->gpr[3] & 0x3FFFFFFFu) + 0x8F0, 12);
         c->spr[CX_SPR_GQR0 + 5] = 0x00070007u;
         c->spr[CX_SPR_GQR0 + 6] = 0x3D043D04u;
     }

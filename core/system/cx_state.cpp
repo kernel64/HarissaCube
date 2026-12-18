@@ -62,6 +62,12 @@ int cx_state_save(CxSystem *s, const char *path)
         r |= put(f, s->bus.ram + CX_MEM2_BASE, CX_MEM2_SIZE);
         for (k = 0; k < n; k++) r |= put(f, parts[k].p, parts[k].size);
     }
+    else if (cx_di_disc_count() > 1)
+    {
+        char t[8] = { 'C', 'X', 'D', 'I', 'S', 'C', 0, 0 };
+        t[6] = (char)cx_di_disc_index();
+        r |= put(f, t, sizeof(t));
+    }
     if (fclose(f)) r = -1;
     return r ? -1 : 0;
 }
@@ -77,6 +83,7 @@ int cx_state_load(CxSystem *s, const char *path)
     CxWiiStatePart parts[64];
     u32 wiiParts = 0, wiiBytes = 0, k;
     int wiiVersion = CX_WII_STATE_VERSION;
+    int discAt = -1;
     u8 *wiiBuf = NULL;
     if (!f) return -1;
     cx_gpu_ring_sync(s);
@@ -124,6 +131,18 @@ int cx_state_load(CxSystem *s, const char *path)
             }
             if (v != CX_WII_STATE_VERSION) CX_INFO("[state] %s: Wii parts of version %d (an older build): converted", path, v);
             wiiVersion = v;
+        }
+        else if (rest == 8)
+        {
+            char t[8];
+            fseek(f, size - 8, SEEK_SET);
+            if (get(f, t, 8) || memcmp(t, "CXDISC", 6) || t[6] < 0 || t[6] >= CX_DISC_MAX)
+            {
+                CX_WARN("[state] %s: 8 bytes more than this build writes", path);
+                fclose(f);
+                return -1;
+            }
+            discAt = t[6];
         }
         else if (rest != 0)
         {
@@ -259,6 +278,13 @@ int cx_state_load(CxSystem *s, const char *path)
         s->gx->vsDirtyMisc = ~0u;
     }
     if (s->jit) cx_jit_reset(s->jit);
+    if (discAt >= 0 && cx_di_disc_count() > 1 && discAt != cx_di_disc_index())
+    {
+        if (cx_di_put_disc(s, discAt)) CX_WARN("[state] made on disc %d, which cannot be opened", discAt + 1);
+        else CX_INFO("[state] made on disc %d: that disc is in the drive", discAt + 1);
+    }
+    else if (discAt >= 0 && cx_di_disc_count() < 2)
+        CX_WARN("[state] made on disc %d of this game, started here without its other discs", discAt + 1);
     cx_gpu_split_resync(s);
     cx_dsp_worker_loaded(s);
     return 0;

@@ -62,6 +62,8 @@ static void update_interrupts(CxSystem *s)
 
 static int ready(void) { return !s_ipc.y1 && !s_ipc.y2 && !(s_ipc.irqFlags & IPC_BROADWAY); }
 
+static u32 s_discAddr[8], s_discN;
+
 static void update_ipc(CxSystem *s)
 {
     if (!ready()) return;
@@ -86,9 +88,23 @@ static void update_ipc(CxSystem *s)
             s_ipc.repWhen[i - 1] = s_ipc.repWhen[i];
         }
         s_ipc.reps--;
+        for (i = 0; i < s_discN; i++)
+            if (s_discAddr[i] == s_ipc.armMsg)
+            {
+                s_discAddr[i] = s_discAddr[--s_discN];
+                cx_discstat_end(s);
+                break;
+            }
         s_ipc.y1 = 1;
         irq_later(s, TB_100);
     }
+}
+
+void cx_wii_ipc_disc_read(CxSystem *s, u32 addr, u32 bytes)
+{
+    if (s_discN >= 8) return;
+    s_discAddr[s_discN++] = addr;
+    cx_discstat_begin(s, bytes);
 }
 
 void cx_wii_ipc_reply(CxSystem *s, u32 addr, s32 result, u32 delay)
@@ -222,6 +238,8 @@ u32 cx_wii_ipc_parts(CxWiiStatePart *out)
 void cx_wii_ipc_reset(CxSystem *s)
 {
     memset(&s_ipc, 0, sizeof(s_ipc));
+    s_discN = 0;
+    g_cxDiscStat.active = 0;
     s_ipc.irqWhen = CX_NEVER;
     s_ipc.irqMask = IPC_BROADWAY;
     cx_sched_cancel(&s->cpu.sched, CX_EV_WII_IPC);

@@ -24,6 +24,7 @@ static int s_targetMs = XB_AUDIO_DEFAULT_MS;
 static IXAudio2 *s_xa;
 static IXAudio2MasteringVoice *s_master;
 static IXAudio2SourceVoice *s_voice;
+static CRITICAL_SECTION s_voiceLock;
 static u32 s_rate;
 static u8 s_slots[SLOTS][SLOT_BYTES];
 static int s_next;
@@ -33,6 +34,7 @@ static u64 s_framesSubmitted;
 static int s_playing;
 static float s_ratio, s_ratioApplied;
 static u64 s_periodFrames;
+int s_voiceLog;
 
 #define RING_SLOTS 128
 #define RING_BYTES 2048
@@ -46,6 +48,9 @@ static int s_stretch;
 #define STR_HS (STR_N - STR_OV)
 #define STR_IN 16384
 #define STR_MAX 2.5f
+#define STR_HIGH 1.2f
+#define STR_DRAIN 0.1f
+#define STR_MIN 0.9f
 static s16 s_in[STR_IN * 2];
 static float s_inMono[STR_IN];
 static u32 s_inLen;
@@ -124,6 +129,7 @@ static void submit_frames(const u8 *samples, u32 len);
 
 int xb_audio_init(void)
 {
+    InitializeCriticalSection(&s_voiceLock);
     if (FAILED(XAudio2Create(&s_xa, 0, XAUDIO2_DEFAULT_PROCESSOR)))
     {
         CX_ERROR("[audio] XAudio2Create failed");
@@ -143,21 +149,41 @@ static void destroy_voice(void)
 {
     if (s_voice)
     {
+        if (s_voiceLog) CX_WARN("[audio] voice change: Stop");
         s_voice->Stop(0);
+        if (s_voiceLog) CX_WARN("[audio] voice change: FlushSourceBuffers");
         s_voice->FlushSourceBuffers();
+        if (s_voiceLog) CX_WARN("[audio] voice change: DestroyVoice");
         s_voice->DestroyVoice();
+        if (s_voiceLog) CX_WARN("[audio] voice change: destroyed");
         s_voice = NULL;
     }
 }
 
 void xb_audio_shutdown(void)
 {
-    destroy_voice();
+    if (s_xa)
+    {
+        EnterCriticalSection(&s_voiceLock);
+        destroy_voice();
+        LeaveCriticalSection(&s_voiceLock);
+    }
     if (s_master) { s_master->DestroyVoice(); s_master = NULL; }
     if (s_xa) { s_xa->Release(); s_xa = NULL; }
 }
 
+static int create_voice_locked(u32 rate);
+
 static int create_voice(u32 rate)
+{
+    int r;
+    EnterCriticalSection(&s_voiceLock);
+    r = create_voice_locked(rate);
+    LeaveCriticalSection(&s_voiceLock);
+    return r;
+}
+
+static int create_voice_locked(u32 rate)
 {
     WAVEFORMATEX wf;
     destroy_voice();
@@ -168,6 +194,7 @@ static int create_voice(u32 rate)
     wf.wBitsPerSample = 16;
     wf.nBlockAlign = 4;
     wf.nAvgBytesPerSec = rate * 4;
+    if (s_voiceLog) CX_WARN("[audio] voice change: CreateSourceVoice(%u Hz)", rate);
     if (FAILED(s_xa->CreateSourceVoice(&s_voice, &wf, 0, XAUDIO2_MAX_FREQ_RATIO, NULL, NULL, NULL)))
     {
         CX_ERROR("[audio] CreateSourceVoice(%u Hz) failed", rate);
@@ -195,6 +222,7 @@ static void sink_process(const u8 *samples, u32 len, u32 rate)
     if (!s_xa || !s_master || len == 0 || rate < 4000 || rate > 96000) return;
     if (!s_voice || rate != s_rate)
     {
+        if (s_voiceLog) CX_WARN("[audio] rate %u -> %u (%u bytes)", s_rate, rate, len);
         if (create_voice(rate)) return;
         s_inLen = 0;
         s_inPos = 0;
@@ -221,8 +249,16 @@ static void sink_process(const u8 *samples, u32 len, u32 rate)
         pending = pending_frames(&queued);
         goal = (float)(s_rate * TARGET_MS / 1000) * 0.5f;
         fill = (float)pending / goal;
-        t = fill >= 1.0f ? 1.0f : 1.0f + (STR_MAX - 1.0f) * (1.0f - fill);
+        if (fill < 1.0f) t = 1.0f + (STR_MAX - 1.0f) * (1.0f - fill);
+        else if (fill <= STR_HIGH || !s_playing) t = 1.0f;
+        else
+        {
+            t = 1.0f - STR_DRAIN * (fill - STR_HIGH);
+            if (t < STR_MIN) t = STR_MIN;
+        }
         s_tempo += (t - s_tempo) * 0.1f;
+        s_stats.fillMs = (u32)((u64)pending * 1000 / s_rate);
+        s_stats.ratioPermille = (u32)(s_tempo * 1000.0f + 0.5f);
         made = stretch_run(8);
         if (made) submit_frames((const u8 *)s_out, made * 4);
         return;
@@ -292,7 +328,14 @@ int xb_audio_queued_ms(void)
 {
     u32 queued, pending;
     if (!s_voice || GetTickCount() - s_lastSubmit > 250) return -1;
+    EnterCriticalSection(&s_voiceLock);
+    if (!s_voice)
+    {
+        LeaveCriticalSection(&s_voiceLock);
+        return -1;
+    }
     pending = pending_frames(&queued);
+    LeaveCriticalSection(&s_voiceLock);
     if (!s_playing) return 0;
     pending += (s_ringWr - s_ringRd) * (RING_BYTES / 4);
     return (int)((u64)pending * 1000 / s_rate);
@@ -309,11 +352,16 @@ void xb_audio_stats(XbAudioStats *out, int reset)
     QueryPerformanceCounter(&t);
     now = (u64)t.QuadPart * 1000 / (u64)freq.QuadPart;
     u64 played = 0;
-    if (s_voice)
+    if (s_xa)
     {
-        XAUDIO2_VOICE_STATE vs;
-        s_voice->GetState(&vs);
-        played = vs.SamplesPlayed;
+        EnterCriticalSection(&s_voiceLock);
+        if (s_voice)
+        {
+            XAUDIO2_VOICE_STATE vs;
+            s_voice->GetState(&vs);
+            played = vs.SamplesPlayed;
+        }
+        LeaveCriticalSection(&s_voiceLock);
     }
     s_stats.playedHz = (lastTick && now != lastTick && played >= lastPlayed) ? (u32)((played - lastPlayed) * 1000 / (now - lastTick)) : 0;
     s_stats.submittedHz = (lastTick && now != lastTick) ? (u32)(s_periodFrames * 1000 / (now - lastTick)) : 0;
@@ -341,11 +389,24 @@ static u32 s_ringDropped;
 
 static DWORD WINAPI audio_thread(LPVOID p)
 {
+    DWORD lastLog = GetTickCount();
+    u32 lastUnder = 0, lastDrop = 0, lastRingDrop = 0;
     (void)p;
     for (;;)
     {
         WaitForSingleObject(s_aevent, 20);
         if (s_aquit) break;
+        if (GetTickCount() - lastLog >= 10000)
+        {
+            lastLog = GetTickCount();
+            if (s_voice && s_playing)
+                CX_INFO("[audio] queue %u ms, tempo %u/1000, ring %u, underruns +%u, dropped +%u/+%u", s_stats.fillMs,
+                        s_stats.ratioPermille, (u32)(s_ringWr - s_ringRd), s_stats.underruns - lastUnder, s_stats.dropped - lastDrop,
+                        s_ringDropped - lastRingDrop);
+            lastUnder = s_stats.underruns;
+            lastDrop = s_stats.dropped;
+            lastRingDrop = s_ringDropped;
+        }
         while (s_ringRd != s_ringWr)
         {
             AudioSlot *sl = &s_ring[s_ringRd % RING_SLOTS];

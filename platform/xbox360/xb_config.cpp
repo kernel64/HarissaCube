@@ -33,6 +33,7 @@ void ConfigDefaults(Config *c)
     c->stateSlot = 1;
     c->rumble = 1;
     c->artDownload = 1;
+    c->logMode = 2;
     for (i = 0; i < 4; i++) cx_padmap_default(&c->padMap[i]);
     c->wiiSideways = 1;
     for (i = 0; i < 4; i++) cx_wiimap_default(&c->wiiMap[i], 1);
@@ -81,6 +82,9 @@ int ConfigParseFile(Config *c, const char *path)
         else if (!strcmp(line, "brightness")) c->brightness = atoi(eq + 1);
         else if (!strcmp(line, "vsync")) c->vsync = atoi(eq + 1);
         else if (!strcmp(line, "fps30")) c->fps30 = atoi(eq + 1) != 0;
+        else if (!strcmp(line, "rtskip")) c->rtSkip = atoi(eq + 1);
+        else if (!strcmp(line, "cpuclock")) c->cpuClock = atoi(eq + 1);
+        else if (!strcmp(line, "discspeed")) { int m = ConfigDiscSpeed(eq + 1); if (m >= 0) c->discSpeed = m; }
         else if (!strcmp(line, "texfilter")) c->texFilter = atoi(eq + 1);
         else if (!strcmp(line, "fxaa")) c->fxaa = atoi(eq + 1);
         else if (!strcmp(line, "sharpen")) c->sharpen = atoi(eq + 1);
@@ -88,6 +92,9 @@ int ConfigParseFile(Config *c, const char *path)
         else if (!strcmp(line, "screen")) c->screen = atoi(eq + 1);
         else if (!strcmp(line, "stateslot")) c->stateSlot = atoi(eq + 1);
         else if (!strcmp(line, "artdownload")) c->artDownload = atoi(eq + 1) != 0;
+        else if (!strcmp(line, "log")) { int m = ConfigLogMode(eq + 1); if (m >= 0) c->logMode = m; }
+        else if (!strcmp(line, "list")) { int m = ConfigListFilter(eq + 1); if (m >= 0) c->listFilter = m; }
+        else if (!strcmp(line, "view")) { int m = ConfigListView(eq + 1); if (m >= 0) c->listView = m; }
         else if (!strcmp(line, "rumble")) c->rumble = atoi(eq + 1);
         else if (!strcmp(line, "lang")) { strncpy(c->lang, eq + 1, sizeof(c->lang) - 1); c->lang[sizeof(c->lang) - 1] = 0; }
         else if (!strncmp(line, "map", 3)) cx_padmap_parse_key(&c->padMap[0], line, eq + 1);
@@ -123,6 +130,13 @@ void ConfigNormalize(Config *c)
     if (c->offsetY > 120) c->offsetY = 120;
     if (c->brightness < 0 || c->brightness > 2) c->brightness = 0;
     if (c->vsync < 0 || c->vsync > 2) c->vsync = 1;
+    if (c->rtSkip < -1 || c->rtSkip > 9) c->rtSkip = 0;
+    if (c->cpuClock < 0 || c->cpuClock > 100) c->cpuClock = 0;
+    else if (c->cpuClock && c->cpuClock < 10) c->cpuClock = 10;
+    if (c->logMode < 0 || c->logMode > 2) c->logMode = 2;
+    c->discSpeed = c->discSpeed == 1 ? 1 : 0;
+    if (c->listFilter < 0 || c->listFilter > 2) c->listFilter = 0;
+    if (c->listView < 0 || c->listView > 1) c->listView = 0;
     if (c->texFilter < 0 || c->texFilter > 2) c->texFilter = 0;
     c->filter = c->filter ? 1 : 0;
     c->fxaa = c->fxaa ? 1 : 0;
@@ -154,7 +168,9 @@ int ConfigWriteMenuKeys(const Config *c, const char *path, int withLang)
     fprintf(f, "# Written by the HarissaCube menu\ncpu=%s\naudioms=%d\nshowfps=%d\n", c->jit ? "jit" : "interp", c->audioMs, c->showFps);
     fprintf(f, "stretch=%d\nzoom=%d\nposx=%d\nposy=%d\nbrightness=%d\nvsync=%d\nrumble=%d\n", c->stretch, c->zoom, c->offsetX,
             c->offsetY, c->brightness, c->vsync, c->rumble);
-    fprintf(f, "widescreen=%d\nartdownload=%d\ndebug=%d\nfps30=%d\n", c->widescreen, c->artDownload, c->debugPanel, c->fps30);
+    fprintf(f, "widescreen=%d\nartdownload=%d\ndebug=%d\nfps30=%d\nrtskip=%d\ncpuclock=%d\n", c->widescreen, c->artDownload, c->debugPanel,
+            c->fps30, c->rtSkip, c->cpuClock);
+    fprintf(f, "discspeed=%s\n", c->discSpeed ? "accurate" : "fast");
     fprintf(f, "texfilter=%d\nfilter=%d\nfxaa=%d\nsharpen=%d\nblur=%d\nscreen=%d\n", c->texFilter, c->filter, c->fxaa, c->sharpen,
             c->blur, c->screen);
     for (i = 0; i < 4; i++)
@@ -199,17 +215,23 @@ int ConfigWriteMenuKeys(const Config *c, const char *path, int withLang)
             fprintf(f, "%swmap_pointer=%s\n%swmap_nstick=%s\n", pre,
                     sticks[m->stick >= 0 && m->stick < CX_STICK_COUNT ? m->stick : 1], pre,
                     sticks[m->cstick >= 0 && m->cstick < CX_STICK_COUNT ? m->cstick : 0]);
+            fprintf(f, "%swmap_invert=%s\n", pre, m->invert == 3 ? "xy" : m->invert == 2 ? "y" : m->invert == 1 ? "x" : "none");
+            fprintf(f, "%swmap_pointer_mode=%s\n", pre, m->ptrAbs ? "absolute" : "relative");
+            fprintf(f, "%swmap_tilt=%s\n", pre, m->tilt == CX_STICK_LEFT ? "left" : m->tilt == CX_STICK_RIGHT ? "right" : "none");
         }
     }
+    if (withLang) fprintf(f, "log=%s\n", ConfigLogName(c->logMode));
+    if (withLang) fprintf(f, "list=%s\n", ConfigListName(c->listFilter));
+    if (withLang) fprintf(f, "view=%s\n", ConfigViewName(c->listView));
     if (withLang && c->lang[0]) fprintf(f, "lang=%s\n", c->lang);
     fclose(f);
     return 1;
 }
 
-int ConfigWriteLang(const char *path, const char *code)
+int ConfigWriteKey(const char *path, const char *key, const char *value)
 {
     static char in[16384], out[16384 + 64];
-    size_t len = 0, used = 0, pos = 0;
+    size_t len = 0, used = 0, pos = 0, kl = strlen(key);
     int found = 0;
     FILE *f = fopen(path, "rb");
     if (f)
@@ -223,9 +245,9 @@ int ConfigWriteLang(const char *path, const char *code)
         size_t end = pos;
         while (end < len && in[end] != '\n') end++;
         if (end < len) end++;
-        if (end - pos >= 5 && !memcmp(in + pos, "lang=", 5))
+        if (end - pos > kl && !memcmp(in + pos, key, kl) && in[pos + kl] == '=')
         {
-            if (!found) used += sprintf(out + used, "lang=%s\n", code);
+            if (!found) used += sprintf(out + used, "%s=%s\n", key, value);
             found = 1;
         }
         else
@@ -236,7 +258,7 @@ int ConfigWriteLang(const char *path, const char *code)
         }
         pos = end;
     }
-    if (!found) used += sprintf(out + used, "lang=%s\n", code);
+    if (!found) used += sprintf(out + used, "%s=%s\n", key, value);
     f = fopen(path, "wb");
     if (!f) return 0;
     if (fwrite(out, 1, used, f) != used)
@@ -246,4 +268,42 @@ int ConfigWriteLang(const char *path, const char *code)
     }
     fclose(f);
     return 1;
+}
+
+int ConfigWriteLang(const char *path, const char *code) { return ConfigWriteKey(path, "lang", code); }
+
+int ConfigLogMode(const char *v)
+{
+    if (!strcmp(v, "full") || !strcmp(v, "0")) return 0;
+    if (!strcmp(v, "errors") || !strcmp(v, "1")) return 1;
+    if (!strcmp(v, "off") || !strcmp(v, "2")) return 2;
+    return -1;
+}
+
+const char *ConfigLogName(int mode) { return mode == 1 ? "errors" : mode == 2 ? "off" : "full"; }
+
+int ConfigListFilter(const char *v)
+{
+    if (!_strnicmp(v, "all", 3)) return 0;
+    if (!_strnicmp(v, "gc", 2)) return 1;
+    if (!_strnicmp(v, "wii", 3)) return 2;
+    return -1;
+}
+
+const char *ConfigListName(int filter) { return filter == 1 ? "gc" : filter == 2 ? "wii" : "all"; }
+
+int ConfigListView(const char *v)
+{
+    if (!_strnicmp(v, "covers", 6) || !strcmp(v, "0")) return 0;
+    if (!_strnicmp(v, "list", 4) || !strcmp(v, "1")) return 1;
+    return -1;
+}
+
+const char *ConfigViewName(int view) { return view == 1 ? "list" : "covers"; }
+
+int ConfigDiscSpeed(const char *v)
+{
+    if (!_strnicmp(v, "fast", 4) || !strcmp(v, "0")) return 0;
+    if (!_strnicmp(v, "accurate", 8) || !strcmp(v, "1")) return 1;
+    return -1;
 }

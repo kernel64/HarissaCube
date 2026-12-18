@@ -11,7 +11,10 @@
 
 #include "../common/cx_fenv.h"
 #include "../cpu/cx_fpu.h"
+#include "../cpu/cx_div64.h"
 #include "../system/cx_hle_thp.h"
+#include "../system/cx_core2.h"
+#include "../system/cx_split.h"
 #include "../system/cx_profile.h"
 #include "../common/cx_log.h"
 #include "../common/cx_mem.h"
@@ -40,18 +43,24 @@ void cx_jit_reset(CxJit *j)
     memset(j->codeMap, 0, s_lines * sizeof(u16));
     memset(j->segHead, 0, s_pages * sizeof(u32));
     j->segRefCount = 0;
+    j->segFree = 0;
+    j->srcUsed = 0;
     memset(j->retArr, 0, sizeof(j->retArr));
     j->retTab = j->retArr;
     j->blockCount = 0;
     if (j->slowMapHash) memset(j->slowMapHash, 0, (size_t)j->slowMapCap * 2 * sizeof(u32));
     j->slowMapCount = 0;
     j->vmChainedCount = 0;
+    memset(j->vmClass, 0, sizeof(j->vmClass));
     j->vmChainedOver = 0;
     j->linkCount = 0;
+    j->linkFree = 0;
+    j->linkFreeCount = 0;
     j->linkSite = NULL;
     j->polySite = NULL;
     j->memUsed = 0;
     j->fmCount = 0;
+    j->exitStubAt = 0xFFFFFFFFu;
     j->coldBase = (j->hotWant ? j->hotWant : j->memSize / 8 * 3) & ~65535u;
     j->coldUsed = j->coldBase;
     cx_jit_emit_runtime(j);
@@ -60,6 +69,22 @@ void cx_jit_reset(CxJit *j)
 }
 
 static void on_code_write(void *ctx, u32 phys, u32 len);
+static int link_room(const CxJit *j) { return j->linkFree || j->linkCount < j->linkCap; }
+static void link_record(CxJit *j, CxJitBlock *b, u32 *site)
+{
+    u32 k = j->linkFree;
+    CxJitLink *l;
+    if (k)
+    {
+        j->linkFree = j->links[k - 1].next;
+        j->linkFreeCount--;
+    }
+    else k = ++j->linkCount;
+    l = &j->links[k - 1];
+    l->site = site;
+    l->next = b->linkHead;
+    b->linkHead = k;
+}
 
 void cx_jit_set_fpins(CxJit *j, u32 n)
 {
@@ -85,6 +110,65 @@ void cx_jit_set_pins_lr(CxJit *j, u32 n, int lr)
     cx_jit_reset(j);
 }
 
+void cx_jit_copy_config(CxJit *dst, const CxJit *src)
+{
+    dst->checkStores = src->checkStores;
+    memcpy(dst->ckSite, src->ckSite, sizeof(dst->ckSite));
+    dst->ckSiteN = src->ckSiteN;
+    dst->niFlush = src->niFlush;
+    dst->noHpStores = src->noHpStores;
+    dst->noFollow = src->noFollow;
+    dst->fastMul = src->fastMul;
+    dst->joinKnow = src->joinKnow;
+    dst->fcLru = src->fcLru;
+    dst->followTaken = src->followTaken;
+    dst->hostCr0 = src->hostCr0;
+    dst->tailExits = src->tailExits;
+    dst->fcmpC = src->fcmpC;
+    dst->idleChain = src->idleChain;
+    dst->idleCalls = src->idleCalls;
+    dst->exactRet = src->exactRet;
+    dst->maxInsns = src->maxInsns;
+    dst->frameCheck = src->frameCheck;
+    dst->shortStores = src->shortStores;
+    dst->fpCtx = src->fpCtx;
+    dst->deadWb = src->deadWb;
+    dst->fifoKeepSlow = src->fifoKeepSlow;
+    dst->pureC = src->pureC;
+    dst->hintSlow = src->hintSlow;
+    dst->noStopAtBlock = src->noStopAtBlock;
+    dst->adaptSplit = src->adaptSplit;
+    dst->joins = src->joins;
+    dst->joinResume = src->joinResume;
+    dst->fpscrNative = src->fpscrNative;
+    dst->leafMax = src->leafMax;
+    dst->fwdSkip = src->fwdSkip;
+    dst->entryCheck = src->entryCheck;
+    dst->linkSuffix = src->linkSuffix;
+    dst->rcBelady = src->rcBelady;
+    dst->storeFwd = src->storeFwd;
+    dst->fifoKeep = src->fifoKeep;
+    dst->strNative = src->strNative;
+    dst->brxNative = src->brxNative;
+    dst->dmalNative = src->dmalNative;
+    dst->qScale = src->qScale;
+    dst->hleRet = src->hleRet;
+    dst->fifoSpec = src->fifoSpec;
+    dst->bclrCont = src->bclrCont;
+    dst->leafJoins = src->leafJoins;
+    dst->estNative = src->estNative;
+    dst->estMemory = src->estMemory;
+    dst->fpccAlways = src->fpccAlways;
+    dst->cacheLoops = src->cacheLoops;
+    dst->followJumps = src->followJumps;
+    dst->dense = src->dense;
+    dst->gatherLimit = src->gatherLimit;
+    dst->downCount = src->downCount;
+    memcpy(dst->pin, src->pin, sizeof(dst->pin));
+    dst->pinMask = src->pinMask;
+    cx_jit_reset(dst);
+}
+
 void cx_jit_set_pins(CxJit *j, u32 n)
 {
     static const s8 order[6] = { 3, 1, 4, 0, 31, 5 };
@@ -100,7 +184,7 @@ void cx_jit_set_pins(CxJit *j, u32 n)
     cx_jit_reset(j);
 }
 
-static CxJit *s_fmJit;
+static CxJit *s_fmJit, *s_fmJit2;
 
 static u32 fm_hash(u32 pc) { return (pc >> 2) * 0x9E3779B1u; }
 
@@ -114,6 +198,36 @@ int cx_jit_fm_learned(const CxJit *j, u32 pc)
         if (j->fmLearn[k] == pc) return 1;
         if (!j->fmLearn[k]) return 0;
     }
+}
+
+int cx_jit_ck_site(const CxJit *j, u32 pc)
+{
+    u32 k;
+    for (k = 0; k < j->ckSiteN; k++)
+        if (j->ckSite[k] == pc) return 1;
+    return 0;
+}
+
+void cx_jit_ck_sites(CxJit *j, const u32 *pcs)
+{
+    j->ckSiteN = 0;
+    while (pcs && *pcs && j->ckSiteN < CX_JIT_CKSITES) j->ckSite[j->ckSiteN++] = *pcs++;
+}
+
+static void ck_note(CxJit *j, u32 pc)
+{
+    int known = cx_jit_ck_site(j, pc);
+    if (!known && j->ckLogged < 16)
+    {
+        j->ckLogged++;
+        CX_INFO("[jit] store at %08X (lr %08X) wrote over recompiled code", pc, j->sys->cpu.lr);
+    }
+    if (known) return;
+    if (j->ckSiteN < CX_JIT_CKSITES) j->ckSite[j->ckSiteN++] = pc;
+    else j->checkStores = 1;
+    if (j->checkStores != 2) return;
+    s_flushWhy = "a new store site wrote over code";
+    j->flushReq = 1;
 }
 
 static void fm_learn(CxJit *j, u32 pc)
@@ -168,6 +282,7 @@ int cx_jit_fault(uintptr_t pc, uintptr_t *resume)
 {
     CxJit *j = s_fmJit;
     u32 off, lo = 0, hi, *at;
+    if (s_fmJit2 && pc >= (uintptr_t)s_fmJit2->mem && pc < (uintptr_t)s_fmJit2->mem + s_fmJit2->memSize) j = s_fmJit2;
     if (!j || !j->fmCount || pc < (uintptr_t)j->mem || pc >= (uintptr_t)j->mem + j->memSize || (pc & 3)) return 0;
     off = (u32)((pc - (uintptr_t)j->mem) / 4);
     if (!is_mem_access(((const u32 *)j->mem)[off])) return 0;
@@ -222,7 +337,8 @@ static void fm_sigsegv(int sig, siginfo_t *si, void *ctx)
 
 static void fm_install(CxJit *j)
 {
-    s_fmJit = j;
+    if (j->secondary) s_fmJit2 = j;
+    else s_fmJit = j;
 #if defined(__linux__) && defined(__powerpc64__)
     {
         static int installed;
@@ -285,6 +401,26 @@ static void vm_flush_hook(int all, u32 ea)
     CxJit *j = s_vmJit;
     u32 k, n = 0;
     if (!j) return;
+    if (j->codeDiag) j->codeDiag->vmFlush[all ? 1 : 0]++;
+    if (j->vmClassOn)
+    {
+        u32 first = all ? 0 : (ea >> 12) & 63, last = all ? 63 : first;
+        for (k = first; k <= last; k++)
+        {
+            CxJitBlock *b = j->vmClass[k], *next;
+            j->vmClass[k] = NULL;
+            for (; b; b = next)
+            {
+                next = b->vmNext;
+                b->vmNext = NULL;
+                b->vmListed = 0;
+                if (!b->valid || b->gen == 0xFFFFFFFFu) continue;
+                b->gen = 0xFFFFFFFFu;
+                drop_links(j, b);
+            }
+        }
+        return;
+    }
     if (j->vmChainedOver)
     {
         for (k = 0; k < j->blockCount; k++)
@@ -315,16 +451,29 @@ static void vm_flush_hook(int all, u32 ea)
     j->vmChainedCount = n;
 }
 
+static int jit_init(CxSystem *sys, void *execMem, u32 size, void (*flushIcache)(void *addr, u32 len), int secondary);
+
 int cx_jit_init(CxSystem *sys, void *execMem, u32 size, void (*flushIcache)(void *addr, u32 len))
+{
+    return jit_init(sys, execMem, size, flushIcache, 0);
+}
+
+int cx_jit_init_secondary(CxSystem *sys, void *execMem, u32 size, void (*flushIcache)(void *addr, u32 len))
+{
+    return jit_init(sys, execMem, size, flushIcache, 1);
+}
+
+static int jit_init(CxSystem *sys, void *execMem, u32 size, void (*flushIcache)(void *addr, u32 len), int secondary)
 {
     CxJit *j;
     if (!CX_JIT_CAN_RUN || !execMem || size < 65536) return -1;
-    g_cxMmuUsed = 0;
+    if (!secondary) g_cxMmuUsed = 0;
     if (!g_cxVmTab) g_cxVmTab = (u32 *)big_zalloc(CX_VM_ENTRIES * sizeof(u32));
     if (size > CX_JIT_MAX_MEM) size = CX_JIT_MAX_MEM;
     j = (CxJit *)big_zalloc(sizeof(CxJit));
     if (!j) return -1;
     j->sys = sys;
+    j->secondary = secondary;
     j->vmTab = g_cxVmTab;
     j->vmChained = (CxJitBlock **)calloc(8192, sizeof(CxJitBlock *));
     if (!j->vmChained) j->vmNoChain = 1;
@@ -337,12 +486,15 @@ int cx_jit_init(CxSystem *sys, void *execMem, u32 size, void (*flushIcache)(void
     j->strNative = 1;
     j->brxNative = 1;
     j->dmalNative = 1;
-    j->hleMask = 0x16FFu;
-    g_cxVmOwner = &sys->cpu;
-    s_vmJit = j;
-    g_cxVmFlushHook = vm_flush_hook;
-    cx_gekko_vm_fill_bats(0);
-    cx_gekko_vm_flush(&sys->cpu, 1, 0);
+    j->hleMask = 0x7FF6FFu;
+    if (!secondary)
+    {
+        g_cxVmOwner = &sys->cpu;
+        s_vmJit = j;
+        g_cxVmFlushHook = vm_flush_hook;
+        cx_gekko_vm_fill_bats(0);
+        cx_gekko_vm_flush(&sys->cpu, 1, 0);
+    }
     j->mem = (u8 *)execMem;
     j->memSize = size;
     j->flushIcache = flushIcache;
@@ -377,8 +529,11 @@ int cx_jit_init(CxSystem *sys, void *execMem, u32 size, void (*flushIcache)(void
     j->tailExits = 0;
     j->entryCheck = 1;
     j->linkSuffix = 1;
+    j->dense = CX_JIT_DENSE_DEFAULT;
     j->polyIC = 0;
     j->cacheLoops = 1;
+    j->vmClassOn = 1;
+    j->revive = 1;
     j->rfiNative = 0;
     j->loopCopy = 0;
     cx_fpu_est_tables(j->estTab);
@@ -394,6 +549,7 @@ int cx_jit_init(CxSystem *sys, void *execMem, u32 size, void (*flushIcache)(void
     j->fifoKeepSlow = 1;
     j->hintSlow = 1;
     j->joins = 1;
+    j->joinKnow = 1;
     j->adaptSplit = 1;
     j->fpscrNative = 1;
     j->followJumps = 1;
@@ -562,8 +718,15 @@ void cx_jit_free(CxSystem *sys)
         cx_gekko_vm_flush(&sys->cpu, 1, 0);
         g_cxVmOwner = NULL;
     }
+    if (s_fmJit2 == j) s_fmJit2 = NULL;
     if (s_fmJit == j) s_fmJit = NULL;
     free(j->vmChained);
+    cx_big_free(j->srcWords);
+    if (j->codeDiag)
+    {
+        cx_big_free(j->codeDiag->tab);
+        free(j->codeDiag);
+    }
     cx_big_free(j->blocks);
     cx_big_free(j->links);
     free(j->pageHead);
@@ -616,16 +779,134 @@ static void drop_links(CxJit *j, CxJitBlock *b)
     while (k)
     {
         CxJitLink *l = &j->links[k - 1];
+        u32 next = l->next;
         cx_jit_unlink(j, l->site);
         j->stats.unlinks++;
-        k = l->next;
+        l->site = NULL;
+        l->next = j->linkFree;
+        j->linkFree = k;
+        j->linkFreeCount++;
+        k = next;
     }
     b->linkHead = 0;
 }
 
+static u64 now(const CxJit *j);
+
+int cx_jit_code_diag(CxJit *j, int logLines)
+{
+    CxJitCodeDiag *d = (CxJitCodeDiag *)calloc(1, sizeof(CxJitCodeDiag));
+    if (!d) return -1;
+    d->mask = (1u << 19) - 1;
+    d->tab = (u32 *)cx_big_alloc(((size_t)d->mask + 1) * 16);
+    if (!d->tab)
+    {
+        free(d);
+        return -1;
+    }
+    memset(d->tab, 0, ((size_t)d->mask + 1) * 16);
+    d->logLeft = logLines;
+    d->runPage = 0xFFFFFFFFu;
+    j->codeDiag = d;
+    return 0;
+}
+
+static void diag_drop(CxJit *j, const CxJitBlock *b, u32 src)
+{
+    CxJitCodeDiag *d = j->codeDiag;
+    u32 *e = d->tab + (((b->pc >> 2) ^ (b->pc >> 23)) & d->mask) * 4;
+    e[0] = b->pc | 1;
+    e[1] = b->phys;
+    e[2] = b->codeSum;
+    e[3] = src;
+    d->drops[src]++;
+}
+
+static void diag_log_flush(CxJit *j)
+{
+    static const char *const names[8] = { "other", "ARAM DMA", "disc", "icbi", "cache DMA", "ICFI", "EXI", "store" };
+    CxJitCodeDiag *d = j->codeDiag;
+    if (d->runPage != 0xFFFFFFFFu && d->logLeft > 0)
+    {
+        d->logLeft--;
+        CX_INFO("[codew] %s page %08X: %u calls (%u bytes the last), %u blocks dropped; pc %08X lr %08X", names[d->runSrc & 7],
+                d->runPage << 12, d->runCalls, d->runLen, d->runDrops, d->runPc, d->runLr);
+    }
+    d->runPage = 0xFFFFFFFFu;
+}
+
+static void diag_add(CxJit *j, const CxJitBlock *b)
+{
+    CxJitCodeDiag *d = j->codeDiag;
+    u32 *e = d->tab + (((b->pc >> 2) ^ (b->pc >> 23)) & d->mask) * 4;
+    if (e[0] != (b->pc | 1))
+    {
+        d->again[0]++;
+        return;
+    }
+    e[0] = 0;
+    if (0) ;
+    else if (e[2] != b->codeSum) d->again[3]++;
+    else
+    {
+        d->again[e[1] == b->phys ? 1 : 2]++;
+        d->sameBy[e[3] & 7]++;
+    }
+}
+
+static void code_write_body(CxJit *j, u32 phys, u32 len);
+
 static void on_code_write(void *ctx, u32 phys, u32 len)
 {
     CxJit *j = (CxJit *)ctx;
+    CxJitCodeDiag *d = j->codeDiag;
+    if (d)
+    {
+        u32 src = g_cxCodeSrc ? g_cxCodeSrc & 7 : len <= 8 ? (u32)CX_CODE_SRC_STORE : 0u;
+        u64 t0 = now(j), drops0 = d->drops[src];
+        j->diagSrc = src;
+        code_write_body(j, phys, len);
+        d->calls[src]++;
+        d->bytes[src] += len;
+        d->ticks[src] += now(j) - t0;
+        if (d->logLeft > 0)
+        {
+            if (d->runPage != (phys >> 12) || d->runSrc != src)
+            {
+                diag_log_flush(j);
+                d->runPage = phys >> 12;
+                d->runSrc = src;
+                d->runCalls = 0;
+                d->runDrops = 0;
+                d->runPc = j->sys->cpu.pc;
+                d->runLr = j->sys->cpu.lr;
+            }
+            d->runCalls++;
+            d->runLen = len;
+            d->runDrops += (u32)(d->drops[src] - drops0);
+        }
+        return;
+    }
+    if (j->checkStores && len <= 8 && !g_cxCodeSrc)
+    {
+        u64 inv = j->stats.invalidations;
+        code_write_body(j, phys, len);
+        if (j->stats.invalidations != inv) ck_note(j, j->storePc ? j->storePc : j->sys->cpu.pc);
+        return;
+    }
+    code_write_body(j, phys, len);
+}
+
+static int seg_in_page(const CxJitBlock *b, u32 p)
+{
+    u32 k;
+    for (k = 0; k < b->nSeg; k++)
+        if ((b->segPhys[k] >> 12) == p) return 1;
+    return 0;
+}
+
+static void code_write_body(CxJit *j, u32 phys, u32 len)
+{
     u32 p, last = (phys + len - 1) >> 12;
     for (p = phys >> 12; p <= last && p < s_pages; p++)
     {
@@ -633,11 +914,14 @@ static void on_code_write(void *ctx, u32 phys, u32 len)
         u32 r;
         while ((b = *link) != NULL)
         {
+            if (j->codeDiag) j->codeDiag->pageWalk++;
             if (!b->valid)
                 *link = b->pageNext;
             else if (block_overlaps(b, phys, len))
             {
+                if (j->codeDiag) diag_drop(j, b, j->diagSrc);
                 b->valid = 0;
+                if (j->dropNoRevive) b->noRevive = 1;
                 code_map(j, b, -1);
                 drop_links(j, b);
                 *link = b->pageNext;
@@ -647,11 +931,52 @@ static void on_code_write(void *ctx, u32 phys, u32 len)
             else
                 link = &b->pageNext;
         }
+        if (j->srcWords)
+        {
+            u32 *rl = &j->segHead[p];
+            while ((r = *rl) != 0)
+            {
+                CxJitSegRef *ref = &j->segRefs[r - 1];
+                int gone = 0;
+                b = ref->block;
+                if (j->codeDiag) j->codeDiag->pageWalk++;
+                if (!b->valid || !seg_in_page(b, p)) gone = 1;
+                else if (block_overlaps(b, phys, len))
+                {
+                    CxJitBlock **pl;
+                    if (j->codeDiag) diag_drop(j, b, j->diagSrc);
+                    b->valid = 0;
+                    if (j->dropNoRevive) b->noRevive = 1;
+                    code_map(j, b, -1);
+                    drop_links(j, b);
+                    for (pl = &j->pageHead[b->phys >> 12]; *pl; pl = &(*pl)->pageNext)
+                        if (*pl == b)
+                        {
+                            *pl = b->pageNext;
+                            break;
+                        }
+                    j->stats.invalidations++;
+                    j->curInvalidated = 1;
+                    gone = 1;
+                }
+                if (gone)
+                {
+                    *rl = ref->next;
+                    ref->next = j->segFree;
+                    ref->block = NULL;
+                    j->segFree = r;
+                }
+                else rl = &ref->next;
+            }
+            continue;
+        }
         for (r = j->segHead[p]; r; r = j->segRefs[r - 1].next)
         {
             b = j->segRefs[r - 1].block;
+            if (j->codeDiag) j->codeDiag->pageWalk++;
             if (b->valid && block_overlaps(b, phys, len))
             {
+                if (j->codeDiag) diag_drop(j, b, j->diagSrc);
                 b->valid = 0;
                 code_map(j, b, -1);
                 drop_links(j, b);
@@ -675,6 +1000,7 @@ int cx_jit_guard_fail(CxJit *j, u32 pc)
     if (b && b->valid)
     {
         b->valid = 0;
+        b->noRevive = 1;
         code_map(j, b, -1);
         drop_links(j, b);
         for (link = &j->pageHead[b->phys >> 12]; *link; link = &(*link)->pageNext)
@@ -699,26 +1025,203 @@ CxJitBlock *cx_jit_new_block(CxJit *j, u32 pc, u32 phys)
     return b;
 }
 
+static u32 block_sum(const CxJit *j, const CxJitBlock *b)
+{
+    const u8 *ram = j->sys->bus.ram;
+    u32 sum = 0, seg, k;
+    for (seg = 0; seg <= b->nSeg; seg++)
+    {
+        u32 phys = seg ? b->segPhys[seg - 1] : b->phys, n = seg ? b->segInsns[seg - 1] : b->firstInsns;
+        for (k = 0; k < n; k++) sum = sum * 31 + cx_load_be32(ram + phys + 4 * k);
+    }
+    return sum;
+}
+
+static int block_stale(CxJit *j, const CxJitBlock *b)
+{
+    CxGekko *c = &j->sys->cpu;
+    u32 k;
+    if (block_sum(j, b) == b->codeSum) return 0;
+    for (k = 0; k < b->nSeg; k++)
+    {
+        u32 ph;
+        if (cx_gekko_translate(c, b->segPc[k], 0, 0, &ph) || ph != b->segPhys[k]) return 2;
+    }
+    return 1;
+}
+
+static void drop_moved(CxJit *j, CxJitBlock *b)
+{
+    static u32 logged;
+    CxJitBlock **pl;
+    if (logged < 16)
+    {
+        logged++;
+        CX_INFO("[jit] block %08X (phys %08X, %u further ranges): a range's page is in another frame now, the block is dropped alone",
+                b->pc, b->phys, b->nSeg);
+    }
+    b->valid = 0;
+    code_map(j, b, -1);
+    drop_links(j, b);
+    for (pl = &j->pageHead[b->phys >> 12]; *pl; pl = &(*pl)->pageNext)
+        if (*pl == b)
+        {
+            *pl = b->pageNext;
+            break;
+        }
+    j->stats.invalidations++;
+}
+
+u32 cx_jit_verify(CxJit *j)
+{
+    static u32 logged;
+    u32 k, bad = 0;
+    for (k = 0; k < j->blockCount; k++)
+    {
+        CxJitBlock *b = &j->blocks[k];
+        if (!b->valid || block_sum(j, b) == b->codeSum) continue;
+        bad++;
+        if (logged < 64)
+        {
+            logged++;
+            CX_WARN("[jit] stale block: pc %08X phys %08X, %u insns (%u first, %u more ranges), code lines %u %u; now %08X %08X %08X %08X",
+                    b->pc, b->phys, b->insns, b->firstInsns, b->nSeg, j->codeMap[b->phys >> 5],
+                    j->codeMap[(b->phys + b->firstInsns * 4 - 1) >> 5], cx_load_be32(j->sys->bus.ram + b->phys),
+                    cx_load_be32(j->sys->bus.ram + b->phys + 4), cx_load_be32(j->sys->bus.ram + b->phys + 8),
+                    cx_load_be32(j->sys->bus.ram + b->phys + 12));
+        }
+        b->codeSum = block_sum(j, b);
+    }
+    return bad;
+}
+
+static void seg_refs_add(CxJit *j, CxJitBlock *b)
+{
+    u32 k;
+    for (k = 0; k < b->nSeg; k++)
+    {
+        u32 p = b->segPhys[k] >> 12, r;
+        CxJitSegRef *ref;
+        if (j->srcWords)
+        {
+            for (r = j->segHead[p]; r; r = j->segRefs[r - 1].next)
+                if (j->segRefs[r - 1].block == b) break;
+            if (r) continue;
+        }
+        if (j->segFree)
+        {
+            r = j->segFree;
+            j->segFree = j->segRefs[r - 1].next;
+        }
+        else if (j->segRefCount < j->segRefCap) r = ++j->segRefCount;
+        else continue;
+        ref = &j->segRefs[r - 1];
+        ref->block = b;
+        ref->next = j->segHead[p];
+        j->segHead[p] = r;
+    }
+}
+
 void cx_jit_add_block(CxJit *j, CxJitBlock *b)
 {
     u32 h = hash_of(b->pc), page = b->phys >> 12;
     b->valid = 1;
+    b->codeSum = block_sum(j, b);
+    if (j->codeDiag) diag_add(j, b);
     b->hashNext = j->hash[h];
     j->hash[h] = b;
     b->pageNext = j->pageHead[page];
     j->pageHead[page] = b;
+    b->wordsAt = 0xFFFFFFFFu;
+    if (j->srcWords && !b->special && !b->idle)
     {
-        u32 k;
-        for (k = 0; k < b->nSeg && j->segRefCount < j->segRefCap; k++)
+        u32 n = b->firstInsns, k;
+        for (k = 0; k < b->nSeg; k++) n += b->segInsns[k];
+        if (j->srcUsed + n <= j->srcCap)
         {
-            CxJitSegRef *r = &j->segRefs[j->segRefCount++];
-            u32 p = b->segPhys[k] >> 12;
-            r->block = b;
-            r->next = j->segHead[p];
-            j->segHead[p] = j->segRefCount;
+            const u8 *ram = j->sys->bus.ram;
+            u8 *w = j->srcWords + 4 * (size_t)j->srcUsed;
+            b->wordsAt = j->srcUsed;
+            memcpy(w, ram + b->phys, 4 * b->firstInsns);
+            w += 4 * b->firstInsns;
+            for (k = 0; k < b->nSeg; k++)
+            {
+                memcpy(w, ram + b->segPhys[k], 4 * b->segInsns[k]);
+                w += 4 * b->segInsns[k];
+            }
+            j->srcUsed += n;
         }
     }
+    seg_refs_add(j, b);
     code_map(j, b, +1);
+}
+
+int cx_jit_revive_setup(CxJit *j)
+{
+    if (!j->revive || j->srcWords) return 0;
+    j->srcCap = 3u << 19;
+    j->srcWords = (u8 *)cx_big_alloc(4 * (size_t)j->srcCap);
+    j->srcUsed = 0;
+    if (!j->srcWords)
+    {
+        j->srcCap = 0;
+        return -1;
+    }
+    return 0;
+}
+
+static CxJitBlock *block_revive(CxJit *j, CxGekko *c, u32 pc, u32 phys, u32 fpVar)
+{
+    CxJitBlock **head = &j->hash[hash_of(pc)], **link, *b;
+    const u8 *ram = j->sys->bus.ram;
+    u32 tries = 0;
+    for (link = head; (b = *link) != NULL; link = &b->hashNext)
+    {
+        u32 segPhys[CX_JIT_MAX_SEG - 1], k, at;
+        int moved;
+        if (b->valid || b->pc != pc || b->fpAssumed != fpVar || b->noRevive || b->wordsAt == 0xFFFFFFFFu) continue;
+        if (++tries > 8) break;
+        at = b->wordsAt;
+        if (memcmp(ram + phys, j->srcWords + 4 * (size_t)at, 4 * b->firstInsns))
+        {
+            j->stats.reviveMiss++;
+            continue;
+        }
+        at += b->firstInsns;
+        moved = b->phys != phys;
+        for (k = 0; k < b->nSeg; k++)
+        {
+            u32 ph;
+            if (cx_gekko_translate(c, b->segPc[k], 0, 0, &ph) || !cx_bus_is_ram(ph) || (ph & CX_RAM_MASK) != ph) break;
+            if (memcmp(ram + ph, j->srcWords + 4 * (size_t)at, 4 * b->segInsns[k])) break;
+            if (ph != b->segPhys[k]) moved = 1;
+            segPhys[k] = ph;
+            at += b->segInsns[k];
+        }
+        if (k < b->nSeg)
+        {
+            j->stats.reviveMiss++;
+            continue;
+        }
+        b->phys = phys;
+        for (k = 0; k < b->nSeg; k++) b->segPhys[k] = segPhys[k];
+        b->valid = 1;
+        b->gen = 0xFFFFFFFFu;
+        b->pageNext = j->pageHead[phys >> 12];
+        j->pageHead[phys >> 12] = b;
+        seg_refs_add(j, b);
+        code_map(j, b, +1);
+        if (link != head)
+        {
+            *link = b->hashNext;
+            b->hashNext = *head;
+            *head = b;
+        }
+        j->stats.revived++;
+        if (moved) j->stats.revivedMoved++;
+        return b;
+    }
+    return NULL;
 }
 
 int cx_jit_block_at(CxJit *j, u32 pc, u32 phys)
@@ -726,7 +1229,16 @@ int cx_jit_block_at(CxJit *j, u32 pc, u32 phys)
     const CxJitBlock *b;
     if (j->codeMap && phys < g_cxRamAlloc && !j->codeMap[phys >> 5]) return 0;
     for (b = j->hash[hash_of(pc)]; b; b = b->hashNext)
-        if (b->valid && b->pc == pc && b->phys == phys) return 1;
+        if (b->valid && b->pc == pc && b->phys == phys)
+        {
+            if (j->checkStores != 1)
+            {
+                int stale = block_stale(j, b);
+                if (stale == 1) j->staleSeen = pc | 1;
+                if (stale) return 0;
+            }
+            return 1;
+        }
     return 0;
 }
 
@@ -826,7 +1338,7 @@ int cx_jit_hle_yield(CxJit *j, u32 pc, u32 index)
     u32 r13 = c->gpr[13], cur, prio, bits, hi, a;
     (void)pc;
     j->curIndex = index;
-    if (!g_cxYieldIdle) return 0;
+    if (!g_cxYieldIdle && !j->yieldAuto) return 0;
     cur = cx_load_be32(ram + 0xE4);
     if ((cur & 0xFE000000u) != 0x80000000u || (cur & 0x01FFFFFFu) + 0x2D4 > CX_RAM_SIZE) return 0;
     cur &= 0x01FFFFFFu;
@@ -866,6 +1378,26 @@ int cx_jit_hle_yield(CxJit *j, u32 pc, u32 index)
         }
         if (!waiting) return 0;
     }
+    if (g_cxYieldIdle != 1)
+    {
+        int spin = c->cycles - j->yieldLast < (u64)j->yieldGap + (j->stats.pollChargeCycles - j->yieldLastCharge);
+        j->yieldLast = c->cycles;
+        j->yieldLastCharge = j->stats.pollChargeCycles;
+        if (!spin) return 0;
+        if (!g_cxYieldIdle)
+        {
+            j->stats.yieldIdleSeen++;
+            if (c->cycles - j->yieldAutoFrom > cx_hz() / 4 || c->cycles < j->yieldAutoFrom)
+            {
+                j->yieldAutoFrom = c->cycles;
+                j->yieldAutoN = 0;
+            }
+            if (++j->yieldAutoN < 20000) return 0;
+            g_cxYieldIdle = 2;
+            CX_WARN("[doctor] thread yields with nobody else ready: %u in a quarter of a second (OSYieldThread at %08X): they "
+                    "wait for the next event from now on (yieldauto=0 turns this off)", j->yieldAutoN, pc);
+        }
+    }
     c->pc = c->npc = c->lr;
     c->cycles += 40;
     if (c->sched.next > c->cycles)
@@ -874,6 +1406,8 @@ int cx_jit_hle_yield(CxJit *j, u32 pc, u32 index)
         j->stats.yieldCycles += c->sched.next - c->cycles;
         c->cycles = c->sched.next;
     }
+    j->yieldLast = c->cycles;
+    j->yieldLastCharge = j->stats.pollChargeCycles;
     return 1;
 }
 
@@ -958,6 +1492,12 @@ int cx_jit_hle_wait(CxJit *j, u32 pc, u32 index)
             j->stats.waitSkips++;
             j->stats.waitCycles += c->sched.next - c->cycles;
             c->cycles = c->sched.next;
+            if (w->leave && g_cxWaitLoopForce != 2)
+            {
+                j->stats.waitLeaves++;
+                c->pc = c->npc = pc;
+                return 1;
+            }
         }
         return 0;
     }
@@ -1043,6 +1583,7 @@ int cx_jit_hle_memcpy(CxJit *j, u32 pc, u32 index)
                     return 0;
                 }
         memmove(d, sp, n);
+        if (dOff >= 0) cx_bus_mark(&j->sys->bus, (u32)dOff, n);
         last = src >= dst ? d[n - 1] : d[0];
     }
     else if (!memcpy_vm(j, dst, src, n, src >= dst, &last))
@@ -1094,6 +1635,18 @@ int cx_jit_hle_sqrt(CxJit *j, u32 pc, u32 index)
     return 1;
 }
 
+static int hle_div64(CxJit *j, u32 index, int kind)
+{
+    j->curIndex = index;
+    if (!cx_div64_run(&j->sys->cpu, kind)) return 0;
+    j->stats.div64Calls++;
+    return 1;
+}
+int cx_jit_hle_div2u(CxJit *j, u32 pc, u32 index) { (void)pc; return hle_div64(j, index, 1); }
+int cx_jit_hle_div2i(CxJit *j, u32 pc, u32 index) { (void)pc; return hle_div64(j, index, 2); }
+int cx_jit_hle_mod2u(CxJit *j, u32 pc, u32 index) { (void)pc; return hle_div64(j, index, 3); }
+int cx_jit_hle_mod2i(CxJit *j, u32 pc, u32 index) { (void)pc; return hle_div64(j, index, 4); }
+
 static const u32 s_tgJudgeFilter[13] = {
     0x9421FFF0u, 0x7C0802A6u, 0x90010014u, 0x7C852378u, 0x8063000Cu, 0x80840004u, 0x81850000u, 0x7D8903A6u,
     0x4E800421u, 0x80010014u, 0x7C0803A6u, 0x38210010u, 0x4E800020u,
@@ -1113,6 +1666,20 @@ static int nd_code(const u8 *ram, u32 a, const u32 *w, u32 n)
 }
 
 u32 g_cxSkipFn[4], g_cxSkipEvery = 1;
+void (*g_cxJitLock)(CxJit *j, int on);
+
+int cx_jit_hle_core2(CxJit *j, u32 pc, u32 index)
+{
+    j->curIndex = index;
+    return cx_core2_hook(&j->sys->cpu, pc);
+}
+
+int cx_jit_hle_split(CxJit *j, u32 pc, u32 index)
+{
+    j->curIndex = index;
+    return cx_split_hook(&j->sys->cpu, pc);
+}
+
 int cx_jit_hle_skipfn(CxJit *j, u32 pc, u32 index)
 {
     CxGekko *c = &j->sys->cpu;
@@ -1123,6 +1690,87 @@ int cx_jit_hle_skipfn(CxJit *j, u32 pc, u32 index)
     c->pc = c->npc = c->lr;
     c->cycles += 4;
     return 1;
+}
+
+#if defined(_XBOX)
+#include <ppcintrinsics.h>
+static u64 pm_ticks(void) { return __mftb(); }
+#else
+static u64 pm_ticks(void) { return 0; }
+#endif
+u32 g_cxPhasePc[CX_PHASE_MAX], g_cxPhaseN;
+u8 g_cxPhaseKind[CX_PHASE_MAX];
+u64 g_cxPhaseStat[CX_PHASE_MAX][3];
+static u64 s_pmT, s_pmC, s_pmSpanT, s_pmSpanC, s_pmOutT, s_pmOutC;
+static int s_pmCur = -1, s_pmSpan = -1;
+
+void cx_jit_phasemark_set(const char *list)
+{
+    const char *q = list;
+    g_cxPhaseN = 0;
+    s_pmCur = s_pmSpan = -1;
+    memset(g_cxPhaseStat, 0, sizeof(g_cxPhaseStat));
+    while (q && *q && g_cxPhaseN < CX_PHASE_MAX)
+    {
+        u8 kind = 0;
+        if (*q == '+') { kind = 1; q++; }
+        else if (*q == '-') { kind = 2; q++; }
+        g_cxPhasePc[g_cxPhaseN] = (u32)strtoul(q, NULL, 16);
+        g_cxPhaseKind[g_cxPhaseN] = kind;
+        if (g_cxPhasePc[g_cxPhaseN]) g_cxPhaseN++;
+        q = strchr(q, ',');
+        if (q) q++;
+    }
+}
+
+int cx_jit_phasemark_pc(u32 pc)
+{
+    u32 k;
+    for (k = 0; k < g_cxPhaseN; k++)
+        if (g_cxPhasePc[k] == pc) return 1;
+    return 0;
+}
+
+int cx_jit_hle_phasemark(CxJit *j, u32 pc, u32 index)
+{
+    CxGekko *c = &j->sys->cpu;
+    u64 t = pm_ticks(), cy = c->cycles;
+    u32 k;
+    j->curIndex = index;
+    for (k = 0; k < g_cxPhaseN && g_cxPhasePc[k] != pc; k++) {}
+    if (k == g_cxPhaseN) return 0;
+    if (g_cxPhaseKind[k] == 1)
+    {
+        s_pmSpan = (int)k;
+        s_pmSpanT = t;
+        s_pmSpanC = cy;
+        return 0;
+    }
+    if (g_cxPhaseKind[k] == 2)
+    {
+        g_cxPhaseStat[k][0]++;
+        if (s_pmSpan >= 0)
+        {
+            g_cxPhaseStat[s_pmSpan][0]++;
+            g_cxPhaseStat[s_pmSpan][1] += t - s_pmSpanT;
+            g_cxPhaseStat[s_pmSpan][2] += cy - s_pmSpanC;
+            s_pmOutT += t - s_pmSpanT;
+            s_pmOutC += cy - s_pmSpanC;
+            s_pmSpan = -1;
+        }
+        return 0;
+    }
+    if (s_pmCur >= 0)
+    {
+        g_cxPhaseStat[s_pmCur][0]++;
+        g_cxPhaseStat[s_pmCur][1] += t - s_pmT - s_pmOutT;
+        g_cxPhaseStat[s_pmCur][2] += cy - s_pmC - s_pmOutC;
+    }
+    s_pmCur = (int)k;
+    s_pmT = t;
+    s_pmC = cy;
+    s_pmOutT = s_pmOutC = 0;
+    return 0;
 }
 
 int cx_jit_hle_drawskip(CxJit *j, u32 pc, u32 index)
@@ -1536,14 +2184,21 @@ static int slow_work(CxJit *j, const CxJitSlowDesc *d, u32 kind, int leave)
         r = cx_jit_gather_flush(j, d->pc);
     }
     else if (j->gatherLen)
+    {
         cx_jit_gather_drain(j);
+        if (kind == CX_SLOW_EXIT)
+        {
+            cx_jit_helper(j, d->pc, d->index);
+            return 1;
+        }
+    }
     else if (kind == CX_SLOW_EXIT)
     {
         cx_jit_helper(j, d->pc, d->index);
         return 1;
     }
     else if (kind == CX_SLOW_LOAD)
-        r = cx_jit_load_io(j, d->pc, j->slowEa, d->io & 0xFF, (d->io >> 8) & 0xFF);
+        r = cx_jit_load_io(j, d->pc, j->slowEa, d->io & 0xE0FFu, (d->io >> 8) & 0x1F);
     else if (kind == CX_SLOW_STORE)
         r = cx_jit_store_io(j, d->pc, j->slowEa, j->slowHi, j->slowLo, d->io);
     if (r == 2)
@@ -1565,8 +2220,8 @@ static void io_hist(CxJit *j, u32 addr, u64 dt)
 {
     u32 k;
     if (addr == 0x0C008000u) k = 0;
-    else for (k = 1; k < 31 && j->stats.ioHistN[k] && j->stats.ioHistAddr[k] != addr; k++) {}
-    j->stats.ioHistAddr[k] = k < 31 ? addr : 0xFFFFFFFFu;
+    else for (k = 1; k < CX_JIT_IOHIST - 1 && j->stats.ioHistN[k] && j->stats.ioHistAddr[k] != addr; k++) {}
+    j->stats.ioHistAddr[k] = k < CX_JIT_IOHIST - 1 ? addr : 0xFFFFFFFFu;
     j->stats.ioHistN[k]++;
     j->stats.ioHistTicks[k] += dt;
 }
@@ -1583,7 +2238,8 @@ int cx_jit_store_io(CxJit *j, u32 pc, u32 ea, u32 hi, u32 lo, u32 size)
         u64 inv = j->stats.invalidations;
         if (ram) j->stats.codeStores++;
         else j->stats.ioStores++;
-        if (!ram || (ea & (0xFFFFFFFFu >> g_cxFmMb)) != phys) fm_learn(j, pc);
+        if (!ram || cx_fm_off(ea) != phys) fm_learn(j, pc);
+        j->storePc = pc;
         if (size == 8)
         {
             cx_bus_write(bus, phys, hi, 4);
@@ -1591,6 +2247,7 @@ int cx_jit_store_io(CxJit *j, u32 pc, u32 ea, u32 hi, u32 lo, u32 size)
         }
         else
             cx_bus_write(bus, phys, hi, (int)size);
+        j->storePc = 0;
         if (ram && j->stats.invalidations != inv) j->stats.codeStoreInvals++;
         if (j->clock)
         {
@@ -1616,9 +2273,10 @@ int cx_jit_load_io(CxJit *j, u32 pc, u32 ea, u32 kind, u32 rd)
     v = cx_bus_read(&j->sys->bus, phys, (int)size);
     if ((kind & 16) && size == 2) v = (u32)(s32)(s16)v;
     c->gpr[rd] = v;
+    if (kind & 32) c->gpr[((kind >> 13) & 7) | (((kind >> 6) & 3) << 3)] = ea;
     j->stats.ioLoads++;
-    if (!cx_bus_is_ram(phys) || (ea & (0xFFFFFFFFu >> g_cxFmMb)) != phys) fm_learn(j, pc);
-    if (!cx_bus_is_ram(phys) || (j->vmIdleOld && (ea & (0xFFFFFFFFu >> g_cxFmMb)) != phys)) j->helperUsed = 1;
+    if (!cx_bus_is_ram(phys) || cx_fm_off(ea) != phys) fm_learn(j, pc);
+    if (!cx_bus_is_ram(phys) || (j->vmIdleOld && cx_fm_off(ea) != phys)) j->helperUsed = 1;
     if (j->ioLog > 0 && !(++j->ioLogSeq & 1023))
     {
         j->ioLog--;
@@ -1637,7 +2295,66 @@ int cx_jit_load_io(CxJit *j, u32 pc, u32 ea, u32 kind, u32 rd)
         }
         j->pollPc = pc;
     }
-    else if (!(phys >= 0x0C006000u && phys < 0x0C006040u)) j->pollPc = 0;
+    else
+    {
+        if (!(phys >= 0x0C006000u && phys < 0x0C006040u)) j->pollPc = 0;
+        if (j->pollCharge && ((phys & 0xFFFF0000u) == 0x0C000000u || (g_cxWii && (phys & 0xFF7F0000u) == 0x0D000000u)))
+        {
+            u32 k = ((pc >> 2) ^ (pc >> 7)) & 15, k2 = (k + 5) & 15;
+            u32 sig = (u32)j->sys->gpu.fifoBytes + j->sys->gpu.gatherCount + j->gatherLen;
+            if (j->pollTabPc[k] != pc && (j->pollTabPc[k2] == pc || j->pollTabLast[k2] < j->pollTabLast[k])) k = k2;
+            if (j->pollTabPc[k] != pc)
+            {
+                j->pollTabPc[k] = pc;
+                j->pollTabVal[k] = j->pollTabVal2[k] = v;
+                j->pollTabN[k] = 0;
+                j->pollTabSig[k] = sig;
+            }
+            else
+            {
+                u64 gap = c->cycles - j->pollTabLast[k];
+                if (v == j->pollTabVal2[k])
+                {
+                    j->pollTabVal2[k] = j->pollTabVal[k];
+                    j->pollTabVal[k] = v;
+                }
+                if (v != j->pollTabVal[k])
+                {
+                    j->pollTabVal2[k] = j->pollTabVal[k];
+                    j->pollTabVal[k] = v;
+                    j->pollTabN[k] = 0;
+                }
+                else if (gap >= 65536 || sig != j->pollTabSig[k])
+                {
+                    j->pollTabN[k] = 0;
+                    j->pollTabSig[k] = sig;
+                }
+                else if (gap < 4096)
+                {
+                    u32 n = j->pollTabN[k];
+                    if (n < 256 + 512) j->pollTabN[k] = n + 1;
+                    if (n >= 256 && c->sched.next > c->cycles)
+                    {
+                        u64 room = c->sched.next - c->cycles,
+                            add = (u64)(u32)j->pollCharge << (n >= 256 + 512 ? 2 : n >= 256 + 256 ? 1 : 0);
+                        if (add > room) add = room;
+                        c->cycles += add;
+                        j->stats.pollCharged++;
+                        j->stats.pollChargeCycles += add;
+                        if (j->pollTold < 4 && n == 256 + 512 && j->pollToldPc[0] != pc && j->pollToldPc[1] != pc &&
+                            j->pollToldPc[2] != pc && j->pollToldPc[3] != pc)
+                        {
+                            j->pollToldPc[j->pollTold++] = pc;
+                            CX_WARN("[doctor] hardware register %08X read again and again at %08X with the same answer (%08X): "
+                                    "each read costs up to %d cycles more (pollcharge=0 turns this off)", phys, pc, v,
+                                    j->pollCharge * 4);
+                        }
+                    }
+                }
+            }
+            j->pollTabLast[k] = c->cycles;
+        }
+    }
     if (j->clock)
     {
         u64 dt = j->clock() - t0;
@@ -1662,6 +2379,7 @@ static void interp_step(CxJit *j, CxGekko *c)
 {
     u64 t0 = now(j);
     cx_jit_gather_drain(j);
+    if (g_cxSplitOn && cx_split_hook_kind(j, c->pc) && cx_split_hook(c, c->pc)) return;
     cx_gekko_step(c);
     j->stats.interpSteps++;
     if (j->clock) j->stats.ticksInterp += j->clock() - t0;
@@ -1852,14 +2570,19 @@ void cx_jit_run_one(CxSystem *sys)
     {
         u32 k, ph;
         for (k = 0; k < j->fmRedoCount; k++)
-            if (j->fmRedo[k] && !cx_gekko_translate(c, j->fmRedo[k], 0, 0, &ph)) on_code_write(j, ph, 4);
+            if (j->fmRedo[k] && !cx_gekko_translate(c, j->fmRedo[k], 0, 0, &ph))
+            {
+                j->dropNoRevive = 1;
+                on_code_write(j, ph, 4);
+                j->dropNoRevive = 0;
+            }
         j->stats.fmRedo += j->fmRedoCount;
         j->fmRedoCount = 0;
     }
     if (j->flushReq)
     {
         j->flushReq = 0;
-        s_flushWhy = "request";
+        if (!s_flushWhy) s_flushWhy = "request";
         cx_jit_reset(j);
     }
     if (j->r1h)
@@ -1903,12 +2626,43 @@ void cx_jit_run_one(CxSystem *sys)
         return;
     }
     b = lookup(j, c->pc, phys, j->fpCtx && (c->msr & CX_MSR_FP) ? 1u : 0u);
+    if (b && (site || poly) && j->checkStores != 1)
+    {
+        int stale = block_stale(j, b);
+        if (stale == 1) j->staleSeen = b->pc | 1;
+        else if (stale == 2)
+        {
+            drop_moved(j, b);
+            b = NULL;
+        }
+    }
+    if (j->staleSeen && j->checkStores != 1)
+    {
+        CX_WARN("[jit] code at %08X was overwritten without a cache flush: stores checked from now on", j->staleSeen & ~1u);
+        j->checkStores = 1;
+        s_flushWhy = "code overwritten without a flush";
+        cx_jit_reset(j);
+        b = NULL;
+        site = NULL;
+    }
+    j->staleSeen = 0;
     if (j->stepUntil && c->cycles >= j->stepUntil) j->stepUntil = 0;
     if (!b && j->stepUntil)
     {
         j->stats.stepSkips++;
         interp_step(j, c);
         return;
+    }
+    if (!b && j->srcWords)
+    {
+        t0 = now(j);
+        b = block_revive(j, c, c->pc, phys, j->fpCtx && (c->msr & CX_MSR_FP) ? 1u : 0u);
+        if (j->clock)
+        {
+            u64 dt = j->clock() - t0;
+            j->stats.ticksRevive += dt;
+            j->stats.ticksCompile += dt;
+        }
     }
     if (!b)
     {
@@ -1956,7 +2710,12 @@ void cx_jit_run_one(CxSystem *sys)
     b->gen = (b->vmPc && j->vmNoChain) ? 0xFFFFFFFFu : full;
     if (b->vmPc && !b->vmListed && b->gen != 0xFFFFFFFFu)
     {
-        if (j->vmChainedCount < 8192) j->vmChained[j->vmChainedCount++] = b;
+        if (j->vmClassOn)
+        {
+            b->vmNext = j->vmClass[(b->pc >> 12) & 63];
+            j->vmClass[(b->pc >> 12) & 63] = b;
+        }
+        else if (j->vmChainedCount < 8192) j->vmChained[j->vmChainedCount++] = b;
         else j->vmChainedOver = 1;
         b->vmListed = 1;
     }
@@ -1977,19 +2736,25 @@ void cx_jit_run_one(CxSystem *sys)
     if (site && from && flushes == j->stats.flushes && c->pc == pc0 && from->valid && !from->idle && !j->replay &&
         (cx_jit_link_data(j, site)[3] == CX_JIT_LINK_PC_R3 || cx_jit_link_data(j, site)[3] == c->pc))
     {
-        if (b->gen != 0xFFFFFFFFu && b->gen == from->gen && (from->fpAssumed || !b->fpAssumed) && j->linkCount < j->linkCap && !cx_jit_link(j, site, b, from->pc))
+        if (b->gen != 0xFFFFFFFFu && b->gen == from->gen && (from->fpAssumed || !b->fpAssumed) && link_room(j) && !cx_jit_link(j, site, b, from->pc))
         {
-            CxJitLink *l = &j->links[j->linkCount++];
-            l->site = site;
-            l->next = b->linkHead;
-            b->linkHead = j->linkCount;
+            link_record(j, b, site);
             j->stats.links++;
             if (cx_jit_link_data(j, site)[3] == CX_JIT_LINK_PC_R3 && site[-2] == CX_JIT_IC_UNSET)
             {
-                site[-4] = 0x3C000000u | (c->pc >> 16);
-                site[-3] = 0x60000000u | (c->pc & 0xFFFF);
-                site[-2] = CX_JIT_IC_SET;
-                if (j->flushIcache) j->flushIcache(site - 4, 12);
+                if ((site[-3] & 0xFFFF0000u) == CX_JIT_IC_XORIS)
+                {
+                    site[-3] = CX_JIT_IC_XORIS | (c->pc >> 16);
+                    site[-2] = CX_JIT_IC_CMPLWI | (c->pc & 0xFFFF);
+                    if (j->flushIcache) j->flushIcache(site - 3, 8);
+                }
+                else
+                {
+                    site[-4] = 0x3C000000u | (c->pc >> 16);
+                    site[-3] = 0x60000000u | (c->pc & 0xFFFF);
+                    site[-2] = CX_JIT_IC_SET;
+                    if (j->flushIcache) j->flushIcache(site - 4, 12);
+                }
                 j->stats.icArmed++;
             }
         }
@@ -1999,7 +2764,7 @@ void cx_jit_run_one(CxSystem *sys)
             {
                 u32 d = b->gen ^ from->gen;
                 int why = b->gen == 0xFFFFFFFFu || from->gen == 0xFFFFFFFFu ? 0 : d == 4 ? 1 : (d & 3) ? 2 : (d >> 3) ? 3
-                          : !(from->fpAssumed || !b->fpAssumed) ? 4 : j->linkCount >= j->linkCap ? 5
+                          : !(from->fpAssumed || !b->fpAssumed) ? 4 : !link_room(j) ? 5
                           : j->memUsed + 256 > j->coldBase ? 6 : 7;
                 j->stats.toChain[why]++;
             }
@@ -2009,14 +2774,11 @@ void cx_jit_run_one(CxSystem *sys)
     if (poly && from && flushes == j->stats.flushes && c->pc == pc0 && from->valid && !from->idle)
     {
         u32 *s = NULL;
-        if (b->gen != 0xFFFFFFFFu && b->gen == from->gen && (from->fpAssumed || !b->fpAssumed) && j->linkCount < j->linkCap) s = cx_jit_poly_add(j, poly, b);
+        if (b->gen != 0xFFFFFFFFu && b->gen == from->gen && (from->fpAssumed || !b->fpAssumed) && link_room(j)) s = cx_jit_poly_add(j, poly, b);
         else cx_jit_poly_add(j, poly, NULL);
         if (s)
         {
-            CxJitLink *l = &j->links[j->linkCount++];
-            l->site = s;
-            l->next = b->linkHead;
-            b->linkHead = j->linkCount;
+            link_record(j, b, s);
             j->stats.links++;
             j->stats.polyAdds++;
         }
@@ -2159,14 +2921,16 @@ void cx_jit_run(CxSystem *sys, u64 cycles)
     c->stop = 0;
     while (c->cycles < end && !c->stop)
     {
-        if (c->sched.when[CX_EV_STOP] != end) cx_sched_set(&c->sched, CX_EV_STOP, end);
+        u64 stopAt = g_cxCore2On ? cx_core2_stop_at(c, end) : g_cxSplitOn ? cx_split_stop_at(c, end) : end;
+        if (c->sched.when[CX_EV_STOP] != stopAt) cx_sched_set(&c->sched, CX_EV_STOP, stopAt);
         if (g_cxFmMb == 3 && sys->jit->fastMem && g_cxWindowSize < CX_WIN_FULL &&
-            (g_cxFmAlias || (sys->cpu.spr[CX_SPR_HID2] & CX_HID2_LCE)))
+            (g_cxFmAlias || (!g_cxFmFold && (sys->cpu.spr[CX_SPR_HID2] & CX_HID2_LCE))))
         {
             if (g_cxFmAlias) CX_WARN("[jit] page-table address %08X would reach RAM through fastmem: fastmem off", g_cxFmAlias & ~1u);
             else CX_WARN("[jit] the locked cache is on: fastmem with the page table off");
             sys->jit->fastMem = 0;
             g_cxFmMb = 2;
+            g_cxFmFold = 0;
             g_cxFmAliasEnd = 0;
             s_flushWhy = "fastmem off";
             cx_jit_reset(sys->jit);
@@ -2176,8 +2940,8 @@ void cx_jit_run(CxSystem *sys, u64 cycles)
             sys->jit->vmMode = 1;
             if (cx_jit_std_map(sys->jit)) cx_gekko_vm_fill_bats(1);
             if (sys->jit->fastMem && g_cxWindowSize < CX_WIN_FULL && g_cxFmMb == 3 && !g_cxFmAlias &&
-                !(sys->cpu.spr[CX_SPR_HID2] & CX_HID2_LCE))
-                CX_INFO("[jit] the game uses the page table: fastmem kept (addresses & 0x1FFFFFFF)");
+                (g_cxFmFold || !(sys->cpu.spr[CX_SPR_HID2] & CX_HID2_LCE)))
+                CX_INFO("[jit] the game uses the page table: fastmem kept (addresses %s)", g_cxFmFold ? "folded, locked cache apart" : "& 0x1FFFFFFF");
             else if (sys->jit->fastMem && g_cxWindowSize < CX_WIN_FULL)
             {
                 CX_WARN("[jit] the game uses the page table: fastmem off (window of %u MB)", g_cxWindowSize >> 20);

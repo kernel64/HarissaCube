@@ -4,6 +4,7 @@
 #include "cx_jit_internal.h"
 #include "cx_ppc_emit.h"
 #include "../system/cx_profile.h"
+#include "../cpu/cx_div64.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -13,6 +14,8 @@
 #include "../common/cx_log.h"
 #include "../hw/cx_hw.h"
 #include "../system/cx_hle_thp.h"
+#include "../system/cx_core2.h"
+#include "../system/cx_split.h"
 #include "cx_recomp.h"
 
 #define OFF_GPR(n) ((s32)(offsetof(CxGekko, gpr) + 4 * (n)))
@@ -22,6 +25,8 @@
 #define OFF_CTR ((s32)offsetof(CxGekko, ctr))
 #define OFF_PC ((s32)offsetof(CxGekko, pc))
 #define OFF_CYCLES ((s32)offsetof(CxGekko, cycles))
+
+static_assert(CX_JIT_MAX_MEM <= (1u << 25), "code memory out of a branch's reach");
 
 static_assert(offsetof(CxJit, codeMap) < 32768 && offsetof(CxJit, fastPage) < 32768, "CxJit fields out of reach");
 
@@ -73,6 +78,7 @@ struct Slow
     u32 l1Join, l1Reg;
     int fm;
     u32 gpc;
+    u32 trampAt, coldAt;
     u64 in, out, fin, fout;
 };
 
@@ -156,6 +162,9 @@ struct Gen
     {
         u32 pc, pos, pending, insn;
         RegState rs;
+        u64 single;
+        int fpOk, fpscrOk, lsqeOk;
+        u32 gqrOk;
     } label[CX_JIT_MAX_INSNS];
     u32 nLabel;
     u8 caDead[CX_JIT_MAX_INSNS];
@@ -267,9 +276,15 @@ static u32 r1_pin(const CxJit *j)
     return 0;
 }
 
+static void fm_off(CxPpcCode *c, u32 rd, u32 rs)
+{
+    ppc_rlwinm(c, rd, rs, 0, g_cxFmMb, 31);
+    if (g_cxFmFold) ppc_rlwimi(c, rd, rs, 29, 5, 5);
+}
+
 static void r1h_set(CxPpcCode *c, const CxJit *j)
 {
-    ppc_rlwinm(c, JR_R1H, r1_pin(j), 0, g_cxFmMb, 31);
+    fm_off(c, JR_R1H, r1_pin(j));
     ppc_add(c, JR_R1H, JR_R1H, JR_RAM);
 }
 static int fpinned(const Gen *g, u32 k) { return (int)((g->j->fpinMask >> k) & 1); }
@@ -869,6 +884,23 @@ static void st_gpr(Gen *g, u32 host, u32 guest)
     g->rs.dirty |= (u16)(1u << k);
 }
 
+static void li32_guest(Gen *g, u32 rt, u32 v)
+{
+    CxPpcCode *c = &g->c;
+    if (!(g->j->dense & CX_JIT_DENSE_LISCLR))
+    {
+        ppc_li32u(c, rt, v);
+        return;
+    }
+    if ((s32)v >= -32768 && (s32)v <= 32767)
+    {
+        ppc_li(c, rt, (s32)v);
+        return;
+    }
+    ppc_lis(c, rt, (s32)(s16)(v >> 16));
+    if (v & 0xFFFF) ppc_ori(c, rt, rt, v & 0xFFFF);
+}
+
 static int s_down;
 
 static void add_cycles(Gen *g, s32 n)
@@ -1096,8 +1128,13 @@ static void exit_to_reg_ret(Gen *g, u32 reg, int ret)
         exit_branch(g, ppc_b_fwd(c) | EXIT_R3);
         return;
     }
-    ppc_lis(c, 0, 0);
-    ppc_ori(c, 0, 0, 0);
+    if (g->j->dense & CX_JIT_DENSE_ICXOR)
+        ppc_put(c, CX_JIT_IC_XORIS);
+    else
+    {
+        ppc_lis(c, 0, 0);
+        ppc_ori(c, 0, 0, 0);
+    }
     ppc_put(c, CX_JIT_IC_UNSET);
     if (ret && g->j->retStack)
     {
@@ -1446,6 +1483,12 @@ static void store_ca_from_host(Gen *g)
 
 enum { FM_AT = 0x80000000u };
 
+static int ck(const Gen *g)
+{
+    int m = g->j->checkStores;
+    return m == 1 || (m == 2 && cx_jit_ck_site(g->j, g->pc));
+}
+
 static void add_slow(Gen *g, u32 at);
 static u32 fast_translate(Gen *g, int store, u32 *slow2, int allowFm)
 {
@@ -1454,10 +1497,11 @@ static u32 fast_translate(Gen *g, int store, u32 *slow2, int allowFm)
     if (g->fm && allowFm)
     {
         at = c->pos | FM_AT;
-        ppc_rlwinm(c, 4, 3, 0, g_cxFmMb, 31);
+        fm_off(c, 4, 3);
     }
     else if (g->stdMap && g->j->vmMode && g->j->vmTab &&
-             (g->j->vmInline == 1 || (g->j->vmInline == 2 && g->codeVm && g->accRa != 1)))
+             (g->j->vmInline == 1 || (g->j->vmInline == 2 && g->codeVm && g->accRa != 1) ||
+              (g->j->vmInline == 3 && g->fmBlock && !g->fm)))
     {
         ppc_rlwinm(c, 0, 3, 0, 20, 31);
         ppc_cmplwi(c, 0, 0, 0xFF8);
@@ -1499,7 +1543,7 @@ static u32 fast_translate(Gen *g, int store, u32 *slow2, int allowFm)
     ppc_rlwimi(c, 4, 3, 0, 15, 31);
     }
     *slow2 = 0xFFFFFFFFu;
-    if (store && g->j->checkStores)
+    if (store && ck(g))
     {
         ppc_rlwinm(c, 6, 4, 28, line_mb(), 30);
         load_ptr(c, 7, (s32)offsetof(CxJit, codeMap), JR_JIT);
@@ -1508,6 +1552,20 @@ static u32 fast_translate(Gen *g, int store, u32 *slow2, int allowFm)
         *slow2 = ppc_bc_fwd(c, 4, 0, PPC_EQ);
     }
     return at;
+}
+
+static void card_mark(Gen *g, u32 ea, s32 off)
+{
+    CxPpcCode *c = &g->c;
+    if (!g->j->cardOn) return;
+    if (off)
+    {
+        ppc_addi(c, 0, ea, off);
+        ea = 0;
+    }
+    ppc_rlwinm(c, 0, ea, 21, 18, 30);
+    ppc_oris(c, 0, 0, (u32)CX_CARD_OFF >> 16);
+    ppc_sthx(c, 0, JR_RAM, 0);
 }
 
 static void add_slow(Gen *g, u32 at)
@@ -1668,7 +1726,7 @@ static u32 hp_base(Gen *g, u32 ra, s32 imm)
     if (g->fm)
     {
         u32 site = c->pos;
-        ppc_rlwinm(c, 4, rb, 0, g_cxFmMb, 31);
+        fm_off(c, 4, rb);
         ppc_add(c, JR_HP, 4, JR_RAM);
         if (g->j->dataPrefetch) hp_prefetch(g, ra, imm);
         add_slow(g, site | FM_AT);
@@ -1936,9 +1994,10 @@ static void emit_load(Gen *g, u32 rd, u32 ra, int indexed, u32 rbOrImm, int size
         if (fm) dd = dst_reg(g, rd);
         at = fast_translate(g, 0, &at2, fm);
         add_slow(g, at);
-        if (!update)
+        if (!update || (ra != 0 && ra != rd))
         {
-            g->slow[g->nSlow - 1].ioLoad = (u32)size | (sign ? 16u : 0u);
+            g->slow[g->nSlow - 1].ioLoad = (u32)size | (sign ? 16u : 0u) |
+                                           (update ? 32u | ((ra >> 3) << 6) | ((ra & 7) << 13) : 0u);
             g->slow[g->nSlow - 1].ioDest = rd;
         }
         if (update) st_gpr(g, 3, ra);
@@ -1979,7 +2038,7 @@ static void emit_store(Gen *g, u32 rs, u32 ra, int indexed, u32 rbOrImm, int siz
         g->slow[g->nSlow - 1].ioHi = rv;
         g->slow[g->nSlow - 1].ioLo = 0;
         g->slowWords += STORE_STUB_WORDS;
-        if (g->j->checkStores)
+        if (ck(g))
         {
             ppc_subf(c, 4, JR_RAM, g->hpReg);
             ppc_addi(c, 4, 4, imm);
@@ -1995,11 +2054,12 @@ static void emit_store(Gen *g, u32 rs, u32 ra, int indexed, u32 rbOrImm, int siz
         if (size == 4) ppc_stw(c, rv, imm, g->hpReg);
         else if (size == 2) ppc_sth(c, rv, imm, g->hpReg);
         else ppc_stb(c, rv, imm, g->hpReg);
+        if (ra != 1) card_mark(g, src_reg(g, ra), imm);
         slow_regs(g, first, gbit(ra) | gbit(rs), 0, 0, 0);
         set_resume(g, first);
         return;
     }
-    if (g->fm && !update && ra != 0 && !g->j->checkStores && g->j->shortStores)
+    if (g->fm && !update && ra != 0 && !ck(g) && g->j->shortStores)
     {
         u32 rv = src_reg(g, rs), rA = src_reg(g, ra), site;
         s32 imm = (s32)(s16)rbOrImm;
@@ -2007,7 +2067,7 @@ static void emit_store(Gen *g, u32 rs, u32 ra, int indexed, u32 rbOrImm, int siz
         if (indexed) ppc_add(c, 3, rA, src_reg(g, rbOrImm));
         else if (!direct) ppc_addi(c, 3, rA, imm);
         site = c->pos | FM_AT;
-        ppc_rlwinm(c, 4, direct ? rA : 3, 0, g_cxFmMb, 31);
+        fm_off(c, 4, direct ? rA : 3);
         add_slow_io(g, site, (u32)size, rv, 0);
         if (direct)
         {
@@ -2017,7 +2077,24 @@ static void emit_store(Gen *g, u32 rs, u32 ra, int indexed, u32 rbOrImm, int siz
         if (size == 4) ppc_stwx(c, rv, JR_RAM, 4);
         else if (size == 2) ppc_sthx(c, rv, JR_RAM, 4);
         else ppc_stbx(c, rv, JR_RAM, 4);
+        if (ra != 1) card_mark(g, direct ? rA : 3, 0);
         slow_regs(g, first, gbit(ra) | gbit(rs) | (indexed ? gbit(rbOrImm) : 0), 0, 0, 0);
+        set_resume(g, first);
+        return;
+    }
+    if ((g->j->dense & CX_JIT_DENSE_STWU) && update && !indexed && ra == 1 && size == 4 && g->r1hKeep && g->fm &&
+        !ck(g) && (!g->j->vmMode || g->j->vmKeepHp))
+    {
+        s32 imm = (s32)(s16)rbOrImm;
+        u32 rv = src_reg(g, rs), r1 = src_reg(g, 1), d;
+        add_slow(g, c->pos | FM_AT);
+        g->slow[g->nSlow - 1].eaReg = (s32)r1;
+        g->slow[g->nSlow - 1].eaOff = imm;
+        ppc_stw(c, rv, imm, JR_R1H);
+        d = dst_reg(g, 1);
+        ppc_addi(c, d, r1, imm);
+        rc_dirty(g, d);
+        slow_regs(g, first, gbit(1) | gbit(rs), gbit(1), 0, 0);
         set_resume(g, first);
         return;
     }
@@ -2040,6 +2117,7 @@ static void emit_store(Gen *g, u32 rs, u32 ra, int indexed, u32 rbOrImm, int siz
     if (size == 4) ppc_stwx(c, 5, JR_RAM, 4);
     else if (size == 2) ppc_sthx(c, 5, JR_RAM, 4);
     else ppc_stbx(c, 5, JR_RAM, 4);
+    if (ra != 1) card_mark(g, 3, 0);
     if (update) st_gpr(g, 3, ra);
     slow_regs(g, first, gbit(ra) | gbit(rs) | (indexed ? gbit(rbOrImm) : 0), update ? gbit(ra) : 0, 0, 0);
     set_resume(g, first);
@@ -2077,7 +2155,7 @@ static void emit_multiple(Gen *g, u32 rd, u32 ra, u32 imm, int store, u32 nbytes
     }
     at = fast_translate(g, 0, &at2, g->fm);
     add_slow(g, at);
-    if (store && g->j->checkStores)
+    if (store && ck(g))
     {
         u32 lines = (len + 31) / 32 + 1;
         ppc_rlwinm(c, 5, 4, 28, line_mb(), 30);
@@ -2161,6 +2239,11 @@ static void emit_multiple(Gen *g, u32 rd, u32 ra, u32 imm, int store, u32 nbytes
             rc_dirty(g, dd);
         }
     }
+    if (store && ra != 1 && g->j->cardOn)
+    {
+        card_mark(g, 3, 0);
+        card_mark(g, 3, (s32)len - 1);
+    }
     if (!store && g->fm)
         for (k = rd; k <= last; k++)
         {
@@ -2187,7 +2270,13 @@ static void check_fp(Gen *g)
         return;
     }
     ppc_lwz(&g->c, 5, (s32)offsetof(CxGekko, msr), JR_CPU);
-    test_mask(&g->c, 5, 5, CX_MSR_FP);
+    if (g->j->dense & CX_JIT_DENSE_GUARDREC)
+    {
+        static_assert(CX_MSR_FP < 0x10000u, "andi. takes 16 bits");
+        ppc_put(&g->c, (28u << 26) | (5u << 21) | (5u << 16) | CX_MSR_FP);
+    }
+    else
+        test_mask(&g->c, 5, 5, CX_MSR_FP);
     add_slow_exit(g, ppc_bc_fwd(&g->c, 12, 0, PPC_EQ));
     g->fpOk = 1;
 }
@@ -2468,8 +2557,16 @@ static void emit_fp_mem(Gen *g, int kind, u32 fd, u32 ra, int indexed, u32 rbOrI
         if (!g->lsqeOk)
         {
             ppc_lwz(c, 5, (s32)(offsetof(CxGekko, spr) + 4 * CX_SPR_HID2), JR_CPU);
+            if (g->j->dense & CX_JIT_DENSE_GUARDREC)
+            {
+                static_assert(CX_HID2_LSQE == 0x80000000u, "LSQE is HID2's bit 0");
+                ppc_put(c, (29u << 26) | (5u << 21) | (5u << 16) | 0x8000u);
+            }
+            else
+            {
             ppc_rlwinm(c, 5, 5, 1, 31, 31);
             ppc_cmpwi(c, 0, 5, 0);
+            }
             add_slow_exit(g, ppc_bc_fwd(c, 12, 0, PPC_EQ));
             g->lsqeOk = 1;
         }
@@ -2519,7 +2616,7 @@ static void emit_fp_mem(Gen *g, int kind, u32 fd, u32 ra, int indexed, u32 rbOrI
                                            (kind == FPM_PSQST && stype == 0));
     size = (kind == FPM_LFD || kind == FPM_STFD) ? 8 : (kind == FPM_PSQL || kind == FPM_PSQST) ? esize * (w ? 1 : 2) : 4;
     hp = hp_use(g, ra, indexed, update) &&
-         !(store && (g->j->checkStores || (g->j->noHpStores && !(ra == 1 && g->r1hKeep && g->fm))));
+         !(store && (ck(g) || (g->j->noHpStores && !(ra == 1 && g->r1hKeep && g->fm))));
     fmOk = store || fastLoad || (kind == FPM_PSQL && qtype >= 4 && qtype <= 7);
     if (g->fm && !fmOk) hp = 0;
     imm = (s32)(s16)rbOrImm;
@@ -2527,7 +2624,7 @@ static void emit_fp_mem(Gen *g, int kind, u32 fd, u32 ra, int indexed, u32 rbOrI
     fifo = store && fifo_ea(g, ra, indexed, rbOrImm, &fea);
     if (fifo) hp = 0;
     sEa = g->fm && store && fastStore && !update && !indexed && ra != 0 && !hp && !fifo && !alignCheck &&
-          g->j->shortStores && !g->j->checkStores && (imm == 0 || (kind == FPM_PSQST && imm >= -32768 && imm <= 32760));
+          g->j->shortStores && !ck(g) && (imm == 0 || (kind == FPM_PSQST && imm >= -32768 && imm <= 32760));
     if (hp_ok(ra, indexed, update) && g->j->sys->cpu.fastFpu)
     {
         int psqs = kind == FPM_PSQST && stype == 0 && g->j->sys->cpu.fastFpu == 2;
@@ -2716,7 +2813,7 @@ static void emit_fp_mem(Gen *g, int kind, u32 fd, u32 ra, int indexed, u32 rbOrI
     if (sEa)
     {
         at = c->pos | FM_AT;
-        ppc_rlwinm(c, 4, src_reg(g, ra), 0, g_cxFmMb, 31);
+        fm_off(c, 4, src_reg(g, ra));
         at2 = 0xFFFFFFFFu;
     }
     else at = fast_translate(g, store, &at2, fmOk);
@@ -2738,7 +2835,7 @@ static void emit_fp_mem(Gen *g, int kind, u32 fd, u32 ra, int indexed, u32 rbOrI
     }
     else add_slow(g, at);
     add_slow(g, at2);
-    if (store && size == 8 && g->j->checkStores)
+    if (store && size == 8 && ck(g))
     {
         ppc_addi(c, 6, 4, 7);
         ppc_rlwinm(c, 6, 6, 28, line_mb(), 30);
@@ -2823,6 +2920,7 @@ static void emit_fp_mem(Gen *g, int kind, u32 fd, u32 ra, int indexed, u32 rbOrI
             ppc_stfs(c, f0, (s32)mo, mb);
             if (kind == FPM_PSQST && !w) ppc_stfs(c, f1, (s32)mo + 4, mb);
         }
+        if (ra != 1 && g->j->cardOn) card_mark(g, (hp || sEa) ? src_reg(g, ra) : 3, (hp || sEa) ? imm : 0);
         if (update) st_gpr(g, 3, ra);
         slow_regs(g, first, gbit(ra) | (indexed ? gbit(rbOrImm) : 0), update ? gbit(ra) : 0,
                   (1ull << (2 * fd)) | (1ull << (2 * fd + 1)), 0);
@@ -2903,6 +3001,7 @@ static void emit_fp_mem(Gen *g, int kind, u32 fd, u32 ra, int indexed, u32 rbOrI
         ppc_stw(c, 8, 0, 4);
         break;
     }
+    if (store && ra != 1 && g->j->cardOn) card_mark(g, (hp || sEa) ? src_reg(g, ra) : 3, (hp || sEa) ? imm : 0);
     if (kind == FPM_LFD)
     {
         fc_drop(g, 2 * fd);
@@ -3040,7 +3139,12 @@ static int emit_fp_arith(Gen *g, u32 op)
     }
     if (need25[0] || (nh == 2 && need25[1]))
     {
-        if (need25[0] && nh == 2 && need25[1])
+        if (need25[0] && nh == 2 && need25[1] && fcr[0] == fcr[1])
+        {
+            emit_force25_2(g, fcr[0], 0xFFFFFFFFu);
+            fcr[0] = fcr[1] = 5;
+        }
+        else if (need25[0] && nh == 2 && need25[1])
         {
             emit_force25_2(g, fcr[0], fcr[1]);
             fcr[0] = 5;
@@ -3490,7 +3594,7 @@ static int emit_native(Gen *g, u32 op)
         int known = a == 0 || ((g->kmask >> a) & 1);
         u32 kv = (a ? g->kval[a] : 0) + (opcd == 14 ? (u32)simm : uimm << 16);
         u32 s = a ? src_reg(g, a) : 0, dd = dst_reg(g, d);
-        if (a == 0) ppc_li32u(c, dd, opcd == 14 ? (u32)simm : uimm << 16);
+        if (a == 0) li32_guest(g, dd, opcd == 14 ? (u32)simm : uimm << 16);
         else if (opcd == 14) ppc_addi(c, dd, s, simm);
         else ppc_addis(c, dd, s, simm);
         rc_dirty(g, dd);
@@ -3531,8 +3635,12 @@ static int emit_native(Gen *g, u32 op)
         return 1;
     }
     case 12: case 13:
+        if (g->j->dense & CX_JIT_DENSE_CARRYIN) ppc_clrldi(c, 3, src_reg(g, a), 32);
+        else
+        {
         ld_gpr(g, 3, a);
         ppc_clrldi(c, 3, 3, 32);
+        }
         ppc_li32u(c, 4, (u32)simm);
         ppc_add(c, 5, 3, 4);
         st_gpr(g, 5, d);
@@ -3540,8 +3648,16 @@ static int emit_native(Gen *g, u32 op)
         if (opcd == 13) update_cr0(g, 5);
         return 1;
     case 8:
+        if (g->j->dense & CX_JIT_DENSE_CARRYIN)
+        {
+            u32 sa = src_reg(g, a);
+            ppc_nor(c, 3, sa, sa);
+        }
+        else
+        {
         ld_gpr(g, 3, a);
         ppc_nor(c, 3, 3, 3);
+        }
         ppc_clrldi(c, 3, 3, 32);
         ppc_li32u(c, 4, (u32)simm);
         ppc_add(c, 5, 3, 4);
@@ -3774,13 +3890,32 @@ static int emit_native(Gen *g, u32 op)
     {
         u32 xo = (op >> 1) & 0x3FF;
         int sub = xo == 8 || xo == 136 || xo == 200 || xo == 232;
+        int direct = (g->j->dense & CX_JIT_DENSE_CARRYIN) != 0;
+        if (direct)
+        {
+            u32 sa = src_reg(g, a);
+            if (sub)
+            {
+                ppc_nor(c, 3, sa, sa);
+                ppc_clrldi(c, 3, 3, 32);
+            }
+            else
+                ppc_clrldi(c, 3, sa, 32);
+        }
+        else
+        {
         ld_gpr(g, 3, a);
         if (sub) ppc_nor(c, 3, 3, 3);
         ppc_clrldi(c, 3, 3, 32);
+        }
         if (xo == 10 || xo == 138 || xo == 8 || xo == 136)
         {
+            if (direct) ppc_clrldi(c, 4, src_reg(g, b), 32);
+            else
+            {
             ld_gpr(g, 4, b);
             ppc_clrldi(c, 4, 4, 32);
+            }
         }
         else if (xo == 234 || xo == 232)
         {
@@ -3913,8 +4048,8 @@ static int emit_native(Gen *g, u32 op)
         }
         if (((op >> 1) & 0x3FF) == 467 && off < 0 && spr != CX_SPR_DEC && spr != CX_SPR_TBL_W && spr != CX_SPR_TBU_W &&
             spr != CX_SPR_PVR && spr != CX_SPR_TBL && spr != CX_SPR_TBU && spr != CX_SPR_HID1 && spr != CX_SPR_HID2 &&
-            spr != CX_SPR_DMAL && !(spr >= CX_SPR_IBAT0U && spr < CX_SPR_IBAT0U + 16) &&
-            !(spr >= CX_SPR_GQR0 && spr < CX_SPR_GQR0 + 8))
+            spr != CX_SPR_DMAL && spr != CX_SPR_SDR1 && !(spr >= CX_SPR_IBAT0U && spr < CX_SPR_IBAT0U + 16) &&
+            !(spr >= CX_SPR_GQR0 && spr < CX_SPR_GQR0 + 8) && spr != CX_SPR_WPAR)
         {
             u32 first = g->nSlow, v = src_reg(g, d);
             ppc_lwz(c, 4, (s32)offsetof(CxGekko, msr), JR_CPU);
@@ -3948,6 +4083,16 @@ static int emit_native(Gen *g, u32 op)
         }
         if (off < 0) return 0;
         (void)off;
+        if ((g->j->dense & CX_JIT_DENSE_SPRMOVE) && spr != 1)
+        {
+            int from = ((op >> 1) & 0x3FF) == 339;
+            u32 gs = from ? (spr == 8 ? G_LR : G_CTR) : d, gd = from ? d : (spr == 8 ? G_LR : G_CTR);
+            u32 rs = src_reg(g, gs), rd = dst_reg(g, gd);
+            ppc_mr(c, rd, rs);
+            rc_dirty(g, rd);
+            if (!from && spr == 8) g->lrKnown = 0;
+            return 1;
+        }
         if (((op >> 1) & 0x3FF) == 339)
         {
             ld_gpr(g, 3, spr == 1 ? G_XER : spr == 8 ? G_LR : G_CTR);
@@ -3959,6 +4104,26 @@ static int emit_native(Gen *g, u32 op)
             st_gpr(g, 3, spr == 8 ? G_LR : G_CTR);
             if (spr == 8) g->lrKnown = 0;
         }
+        return 1;
+    }
+    case 512:
+    {
+        u32 fd = (op >> 23) & 7, x;
+        if (!(g->j->dense & CX_JIT_DENSE_MCRXR) || (op & 0x007FF801u)) return 0;
+        x = rc_reg(g, G_XER);
+        if (g->hcr && fd == 0)
+        {
+            ppc_rlwinm(c, 0, x, 28, 0, 31);
+            ppc_put(c, 0x7C100120u | (0u << 21) | (0x40u << 12));
+        }
+        else
+        {
+            u32 cr = rc_reg(g, G_CR);
+            ppc_rlwimi(c, cr, x, (32 - 4 * fd) & 31, 4 * fd, 4 * fd + 3);
+            rc_dirty(g, cr);
+        }
+        ppc_rlwinm(c, x, x, 0, 4, 31);
+        rc_dirty(g, x);
         return 1;
     }
     case 19:
@@ -4073,6 +4238,7 @@ static int emit_native(Gen *g, u32 op)
     case 146:
     {
         u32 first = g->nSlow, ok;
+        if (g->j->eeHook) return 0;
         ld_gpr(g, 3, d);
         ppc_lwz(c, 4, (s32)offsetof(CxGekko, msr), JR_CPU);
         test_mask(c, 5, 4, CX_MSR_PR);
@@ -4121,6 +4287,7 @@ static int emit_native(Gen *g, u32 op)
     case 1014:
     {
         u32 first = g->nSlow, at, at2;
+        cx_gekko_ic_keep(&g->j->sys->cpu, g->pc);
         ppc_lwz(c, 5, (s32)(offsetof(CxGekko, spr) + 4 * CX_SPR_HID0), JR_CPU);
         test_mask(c, 5, 5, CX_HID0_DCE);
         add_slow(g, ppc_bc_fwd(c, 12, 0, PPC_EQ));
@@ -4141,6 +4308,7 @@ static int emit_native(Gen *g, u32 op)
         ppc_std(c, 0, 8, 4);
         ppc_std(c, 0, 16, 4);
         ppc_std(c, 0, 24, 4);
+        card_mark(g, 3, 0);
         slow_regs(g, first, gbit(a) | gbit(b), 0, 0, 0);
         set_resume(g, first);
         return 1;
@@ -4181,6 +4349,8 @@ static int can_follow(Gen *g, u32 target, int kind)
     g->followJoin = 0;
     if (g->j->noChain || g->j->noFollow || g->nSeg >= CX_JIT_MAX_SEG) return 0;
     if (g->insn + 8 >= CX_JIT_MAX_INSNS || (target & 3) || target == g->blockPc) return 0;
+    if (g_cxCore2On && cx_core2_hook_kind(g->j, target)) return 0;
+    if (g_cxSplitOn && cx_split_hook_kind(g->j, target)) return 0;
     if (cx_gekko_translate(cpu, target, 0, 0, &ph) || !cx_bus_is_ram(ph) || (ph & CX_RAM_MASK) != ph) return 0;
     for (k = 0; k < g->nSeg; k++)
         if (ph >= g->segPhys[k] && ph < g->segPhys[k] + g->segLen[k] * 4 + (g->exactRet && k + 1 < g->nSeg ? 0 : 4)) return 0;
@@ -4344,6 +4514,46 @@ static int pc_in(const u32 *set, u32 n, u32 pc)
     return 0;
 }
 
+static struct BackKnow
+{
+    u32 pc;
+    u64 single;
+    int fpOk, fpscrOk, lsqeOk;
+    u32 gqrOk;
+} s_backKnow[8];
+static u32 s_nBackKnow;
+static int s_backBad, s_backOff;
+
+static BackKnow *back_find(u32 pc)
+{
+    u32 k;
+    for (k = 0; k < s_nBackKnow; k++)
+        if (s_backKnow[k].pc == pc) return &s_backKnow[k];
+    return NULL;
+}
+
+static void back_hint(Gen *g, u32 target)
+{
+    BackKnow *bk = back_find(target);
+    if (!bk)
+    {
+        if (s_nBackKnow >= sizeof(s_backKnow) / sizeof(s_backKnow[0])) return;
+        bk = &s_backKnow[s_nBackKnow++];
+        bk->pc = target;
+        bk->single = g->single;
+        bk->fpOk = g->fpOk;
+        bk->fpscrOk = g->fpscrOk;
+        bk->lsqeOk = g->lsqeOk;
+        bk->gqrOk = g->gqrOk;
+        return;
+    }
+    bk->single &= g->single;
+    bk->fpOk &= g->fpOk;
+    bk->fpscrOk &= g->fpscrOk;
+    bk->lsqeOk &= g->lsqeOk;
+    bk->gqrOk &= g->gqrOk;
+}
+
 static void join_add(Gen *g, u32 at, u32 target, int backward)
 {
     Gen::Join *jn = &g->join[g->nJoin++];
@@ -4373,6 +4583,23 @@ static void join_add(Gen *g, u32 at, u32 target, int backward)
         jn->l = g->label[k].rs;
         jn->lpending = g->label[k].pending;
         jn->resolved = 1;
+        {
+            const Gen::Label *l = &g->label[k];
+            if ((l->single & ~g->single) || (l->fpOk && !g->fpOk) || (l->fpscrOk && !g->fpscrOk) || (l->lsqeOk && !g->lsqeOk) ||
+                (l->gqrOk & ~g->gqrOk))
+            {
+                BackKnow *bk = back_find(target);
+                if (bk)
+                {
+                    bk->single &= g->single;
+                    bk->fpOk &= g->fpOk;
+                    bk->fpscrOk &= g->fpscrOk;
+                    bk->lsqeOk &= g->lsqeOk;
+                    bk->gqrOk &= g->gqrOk;
+                }
+                s_backBad = 1;
+            }
+        }
     }
     g->slowWords += 72;
     g->j->stats.joins++;
@@ -4417,11 +4644,24 @@ static void join_label(Gen *g, u32 pc)
     }
     if (back)
     {
-        g->single = 0;
+        const BackKnow *bk = g->j->joinKnow && !s_backOff ? back_find(pc) : NULL;
+        if (bk)
+        {
+            g->single &= bk->single;
+            g->fpOk &= bk->fpOk;
+            g->fpscrOk &= bk->fpscrOk;
+            g->lsqeOk &= bk->lsqeOk;
+            g->gqrOk &= bk->gqrOk;
+            if (g->single || g->fpOk || g->gqrOk) g->j->stats.joinKnowLabels++;
+        }
+        else
+        {
+            g->single = 0;
+            g->fpOk = g->fpscrOk = g->lsqeOk = 0;
+            g->gqrOk = 0;
+        }
         g->kmask = 0;
         g->hpGuest = -1;
-        g->fpOk = g->fpscrOk = g->lsqeOk = 0;
-        g->gqrOk = 0;
     }
     g->fusePc = 0;
     {
@@ -4450,6 +4690,11 @@ static void join_label(Gen *g, u32 pc)
         l->insn = g->insn;
         l->pending = g->pending;
         l->rs = g->rs;
+        l->single = g->single;
+        l->fpOk = g->fpOk;
+        l->fpscrOk = g->fpscrOk;
+        l->lsqeOk = g->lsqeOk;
+        l->gqrOk = g->gqrOk;
     }
 }
 
@@ -4560,7 +4805,7 @@ static int emit_branch(Gen *g, u32 op)
         if (lk)
         {
             u32 l = dst_reg(g, G_LR);
-            ppc_li32u(c, l, g->pc + 4);
+            li32_guest(g, l, g->pc + 4);
             rc_dirty(g, l);
         }
         if (lk && can_follow(g, target, FOLLOW_CALL))
@@ -4653,7 +4898,7 @@ static int emit_branch(Gen *g, u32 op)
     {
         u32 l = dst_reg(g, G_LR);
         g->lrKnown = 0;
-        ppc_li32u(c, l, g->pc + 4);
+        li32_guest(g, l, g->pc + 4);
         rc_dirty(g, l);
     }
     if (opcd == 16 && !lk && ((bo & 4) != 0) != ((bo & 16) != 0) && g->nTail < sizeof(g->tail) / sizeof(g->tail[0]) &&
@@ -4708,6 +4953,8 @@ static int emit_branch(Gen *g, u32 op)
         ppc_patch_here(c, skip);
         return 3;
     }
+    if (opcd == 16 && !lk && g->recordLive && g->nSeg == 1 && target <= g->pc && target != g->blockPc && target > g->blockPc)
+        back_hint(g, target);
     if (opcd == 16 && !lk && g->joinsOn && g->segJoinable && target != g->blockPc && ((bo & 4) != 0) != ((bo & 16) != 0) &&
         g->nJoin < CX_JIT_MAX_INSNS &&
         ((target > g->pc && pc_in(g->joinFwd, g->nJoinFwd, target)) ||
@@ -5172,6 +5419,94 @@ void cx_jit_emit_runtime(CxJit *j)
         *(void **)&j->g4qKernel = (void *)kstart;
 #endif
     }
+    {
+        enum { KF = 256 };
+        u32 *kstart = c->buf + c->pos, k, top, bfirst, bstore;
+        static const u8 mo[12] = { 0x00, 0x04, 0x08, 0x10, 0x14, 0x18, 0x20, 0x24, 0x28, 0x30, 0x34, 0x38 };
+#if defined(CX_JIT_ABI_XBOX)
+        ppc_stwu(c, 1, -KF, 1);
+#else
+        ppc_stdu(c, 1, -KF, 1);
+#endif
+        for (k = 0; k < 18; k++) ppc_stfd(c, 14 + k, 112 + 8 * (s32)k, 1);
+        ppc_mtctr(c, 4);
+        top = c->pos;
+        ppc_lwz(c, 6, 28, 3);
+        ppc_lwz(c, 7, 32, 3);
+        ppc_add(c, 6, 6, 5);
+        for (k = 0; k < 7; k++) ppc_lfs(c, k, 4 * (s32)k, 3);
+        for (k = 0; k < 12; k++) ppc_lfs(c, 14 + k, mo[k], 6);
+        for (k = 0; k < 3; k++)
+        {
+            ppc_fmuls(c, 7 + k, 1, 17 + k);
+            ppc_put(c, ppc_a(59, 7 + k, 0, 7 + k, 14 + k, 29));
+            ppc_put(c, ppc_a(59, 7 + k, 2, 7 + k, 20 + k, 29));
+            ppc_fadds(c, 7 + k, 23 + k, 7 + k);
+            ppc_fmuls(c, 10 + k, 4, 17 + k);
+            ppc_put(c, ppc_a(59, 10 + k, 3, 10 + k, 14 + k, 29));
+            ppc_put(c, ppc_a(59, 10 + k, 5, 10 + k, 20 + k, 29));
+        }
+        ppc_cmpwi(c, 0, 7, 0);
+        bfirst = c->pos;
+        ppc_put(c, 0x41820000u);
+        for (k = 0; k < 6; k++) ppc_put(c, ppc_a(59, 26 + k, 7 + k, 26 + k, 6, 29));
+        bstore = ppc_b_fwd(c);
+        ppc_patch_here(c, bfirst);
+        for (k = 0; k < 6; k++) ppc_fmuls(c, 26 + k, 7 + k, 6);
+        ppc_patch_here(c, bstore);
+        for (k = 0; k < 6; k++) ppc_stfs(c, 26 + k, 40 + 4 * (s32)k, 3);
+        ppc_addi(c, 3, 3, 64);
+        ppc_put(c, 0x42000000u | (((top - c->pos) * 4) & 0xFFFCu));
+        for (k = 0; k < 18; k++) ppc_lfd(c, 14 + k, 112 + 8 * (s32)k, 1);
+        ppc_addi(c, 1, 1, KF);
+        ppc_blr(c);
+#if defined(CX_JIT_ABI_ELFV1)
+        j->mhDesc[0] = (u64)(uintptr_t)kstart;
+        j->mhDesc[1] = ((const u64 *)(uintptr_t)helper_addr())[1];
+        j->mhDesc[2] = 0;
+        *(void **)&j->mhKernel = (void *)j->mhDesc;
+#else
+        *(void **)&j->mhKernel = (void *)kstart;
+#endif
+    }
+    {
+        enum { KF = 224 };
+        u32 *kstart = c->buf + c->pos, k, top;
+#if defined(CX_JIT_ABI_XBOX)
+        ppc_stwu(c, 1, -KF, 1);
+#else
+        ppc_stdu(c, 1, -KF, 1);
+#endif
+        for (k = 0; k < 13; k++) ppc_stfd(c, 13 + k, 112 + 8 * (s32)k, 1);
+        for (k = 0; k < 13; k++) ppc_lfs(c, k < 12 ? 14 + k : 13, 4 * (s32)k, 3);
+        ppc_addi(c, 3, 3, 64);
+        ppc_mtctr(c, 4);
+        top = c->pos;
+        for (k = 0; k < 3; k++) ppc_lfs(c, k, 4 * (s32)k, 3);
+        for (k = 0; k < 3; k++)
+        {
+            u32 m = 14 + 4 * k;
+            ppc_fmuls(c, 3, m, 0);
+            ppc_fmuls(c, 4, m + 1, 1);
+            ppc_put(c, ppc_a(59, 5, m + 2, 3, 2, 29));
+            ppc_put(c, ppc_a(59, 6, m + 3, 4, 13, 29));
+            ppc_fadds(c, 7, 5, 6);
+            ppc_stfs(c, 7, 16 + 4 * (s32)k, 3);
+        }
+        ppc_addi(c, 3, 3, 32);
+        ppc_put(c, 0x42000000u | (((top - c->pos) * 4) & 0xFFFCu));
+        for (k = 0; k < 13; k++) ppc_lfd(c, 13 + k, 112 + 8 * (s32)k, 1);
+        ppc_addi(c, 1, 1, KF);
+        ppc_blr(c);
+#if defined(CX_JIT_ABI_ELFV1)
+        j->ggsDesc[0] = (u64)(uintptr_t)kstart;
+        j->ggsDesc[1] = ((const u64 *)(uintptr_t)helper_addr())[1];
+        j->ggsDesc[2] = 0;
+        *(void **)&j->ggsKernel = (void *)j->ggsDesc;
+#else
+        *(void **)&j->ggsKernel = (void *)kstart;
+#endif
+    }
 #if defined(CX_JIT_ABI_ELFV1)
     {
         u64 *desc = (u64 *)j->mem;
@@ -5306,31 +5641,41 @@ int cx_jit_link(CxJit *j, u32 *site, CxJitBlock *b, u32 fromPc)
 
 u32 *cx_jit_poly_add(CxJit *j, u32 *n, CxJitBlock *b)
 {
-    u32 *p = (u32 *)(j->mem + j->memUsed);
+    u32 *p = (u32 *)(j->mem + j->memUsed), *p0 = p;
     if (!b || n[2] >= CX_JIT_POLY_MAX || j->memUsed + 512 > j->coldBase)
     {
         patch_branch(j, n, j->rtExitR3, 0);
         return NULL;
     }
-    p[0] = 0x3C000000u | (b->pc >> 16);
-    p[1] = 0x60000000u | (b->pc & 0xFFFF);
-    p[2] = CX_JIT_IC_SET;
-    p[3] = 0x40820000u | 12u;
+    if (j->dense & CX_JIT_DENSE_ICXOR)
+    {
+        p[0] = CX_JIT_IC_XORIS | (b->pc >> 16);
+        p[1] = CX_JIT_IC_CMPLWI | (b->pc & 0xFFFF);
+        p[2] = 0x40820000u | 12u;
+        p += -1;
+    }
+    else
+    {
+        p[0] = 0x3C000000u | (b->pc >> 16);
+        p[1] = 0x60000000u | (b->pc & 0xFFFF);
+        p[2] = CX_JIT_IC_SET;
+        p[3] = 0x40820000u | 12u;
+    }
     p[4] = 0;
     p[5] = n[1];
     patch_branch(j, p + 6, j->rtPolyReq, 1);
     p[7] = n[1];
     p[8] = n[2] + 1;
-    j->memUsed += 48;
+    j->memUsed += (j->dense & CX_JIT_DENSE_ICXOR) ? 32 : 48;
     if (cx_jit_link(j, p + 4, b, 0xFFFFFFFFu))
     {
         patch_branch(j, p + 4, j->rtExitR3, 0);
-        if (j->flushIcache) j->flushIcache(p, 36);
+        if (j->flushIcache) j->flushIcache(p0, 36);
         patch_branch(j, n, j->rtExitR3, 0);
         return NULL;
     }
-    if (j->flushIcache) j->flushIcache(p, 36);
-    patch_branch(j, n, p, 0);
+    if (j->flushIcache) j->flushIcache(p0, 36);
+    patch_branch(j, n, p0, 0);
     return p + 4;
 }
 
@@ -5631,6 +5976,21 @@ static int drawskip_match(const u8 *code, u32 pc)
     return 1;
 }
 
+static int drawfn_match(const u8 *ram, u32 phys)
+{
+    u32 k, n = g_cxDrawFn[0];
+    if (cx_load_be32(ram + phys) != g_cxDrawFn[1] || phys + 4 * n > CX_RAM_SIZE) return 0;
+    for (k = 1; k < n; k++)
+    {
+        u32 w = cx_load_be32(ram + phys + 4 * k), e = g_cxDrawFn[1 + k];
+        if ((e & 0xFC000003u) == 0x48000001u) { w &= 0xFC000003u; e &= 0xFC000003u; }
+        else if ((e >> 26) >= 32 && ((e >> 16) & 31) == 13) { w >>= 16; e >>= 16; }
+        if (w != e) return 0;
+    }
+    CX_INFO("[jit] the game's draw call at %08X", 0x80000000u + phys);
+    return 1;
+}
+
 static int sqrt_match(const u8 *code)
 {
     u32 k;
@@ -5815,6 +6175,8 @@ static void emit_hle_concat(Gen *g, u32 table, u32 insns)
     }
     for (k = 0; k < 12; k++) HLE_PS(6 + k / 2, k & 1, k);
     HLE_PS(31, 1, 13);
+    card_mark(g, h[2], 0);
+    card_mark(g, h[2], 44);
     if (g->j->linkProf)
     {
         ppc_ld(c, 11, (s32)offsetof(CxJit, hleRuns), JR_JIT);
@@ -5829,6 +6191,78 @@ static void emit_hle_concat(Gen *g, u32 table, u32 insns)
         lr = src_reg(g, G_LR);
         ppc_rlwinm(c, 3, lr, 0, 0, 29);
         g->pending = insns;
+        exit_to_reg_ret(g, 3, 1);
+        g->pending = 0;
+    }
+    g->rs = saved;
+    g->j->stats.hleCalls++;
+    for (k = 0; k < nf; k++) ppc_patch_here(c, fb[k]);
+}
+
+static const u32 s_m44[37] = {
+    0x9421FFE8u, 0xBFA1000Cu, 0x3BC40010u, 0x3BE50004u, 0x39840020u, 0x38C50008u, 0x38E40030u, 0x3905000Cu,
+    0x39200000u, 0x3BA00004u, 0x55202036u, 0x7FA903A6u, 0x39490001u, 0x7D601A14u, 0x39200000u, 0x7DA9F42Eu,
+    0x7C1F042Eu, 0x7D69242Eu, 0x7D45042Eu, 0xEDAD0032u, 0x7D89642Eu, 0x7D26042Eu, 0xED6B6ABAu, 0x7C093C2Eu,
+    0x7DA8042Eu, 0xED8C5A7Au, 0x39290004u, 0xEC00637Au, 0xD00B0000u, 0x396B0004u, 0x4200FFC4u, 0x7D495378u,
+    0x2C090003u, 0x4081FFA0u, 0xBBA1000Cu, 0x38210018u, 0x4E800020u,
+};
+
+const u32 *cx_jit_hle_m44_words(void) { return s_m44; }
+
+static void emit_hle_m44(Gen *g)
+{
+    CxPpcCode *c = &g->c;
+    u32 fb[8], nf = 0, k, i, j, h[3];
+    static const u32 guest[3] = { 4, 5, 3 };
+    RegState saved;
+    for (k = 0; k < 3; k++) h[k] = src_reg(g, guest[k]);
+    ppc_lwz(c, 6, (s32)offsetof(CxGekko, msr), JR_CPU);
+    test_mask(c, 7, 6, CX_MSR_FP);
+    fb[nf++] = ppc_bc_fwd(c, 12, 0, PPC_EQ);
+    ppc_li32u(c, 7, CX_RAM_ALLOC - 64);
+    for (k = 0; k < 3; k++)
+    {
+        ppc_rlwinm(c, 8 + k, h[k], 0, 2, 31);
+        ppc_cmplw(c, 0, 8 + k, 7);
+        fb[nf++] = ppc_bc_fwd(c, 12, 0, PPC_GT);
+    }
+    for (k = 0; k < 2; k++)
+    {
+        ppc_subf(c, 6, 8 + k, 10);
+        ppc_addi(c, 6, 6, 63);
+        ppc_cmplwi(c, 0, 6, 126);
+        fb[nf++] = ppc_bc_fwd(c, 4, 0, PPC_GT);
+    }
+    for (k = 0; k < 3; k++) ppc_add(c, 8 + k, 8 + k, JR_RAM);
+    for (k = 0; k < 16; k++) ppc_lfs(c, k, (s32)(4 * k), 8);
+    for (i = 0; i < 4; i++)
+    {
+        for (k = 0; k < 4; k++) ppc_lfs(c, 16 + k, (s32)(16 * i + 4 * k), 9);
+        for (j = 0; j < 4; j++) hle_fmuls(c, 20 + j, 4 + j, 17);
+        for (j = 0; j < 4; j++) hle_fmadds(c, 20 + j, j, 16, 20 + j);
+        if (i == 3) HLE_PS(11, 0, 23), HLE_PS(11, 1, 23);
+        for (j = 0; j < 4; j++) hle_fmadds(c, 20 + j, 8 + j, 18, 20 + j);
+        if (i == 3) HLE_PS(12, 0, 23), HLE_PS(12, 1, 23);
+        for (j = 0; j < 4; j++) hle_fmadds(c, 20 + j, 12 + j, 19, 20 + j);
+        for (j = 0; j < 4; j++) ppc_stfs(c, 20 + j, (s32)(16 * i + 4 * j), 10);
+    }
+    HLE_PS(0, 0, 23); HLE_PS(0, 1, 23);
+    HLE_PS(9, 0, 18); HLE_PS(9, 1, 18);
+    HLE_PS(10, 0, 16); HLE_PS(10, 1, 16);
+    HLE_PS(13, 0, 19); HLE_PS(13, 1, 19);
+    card_mark(g, h[2], 0);
+    card_mark(g, h[2], 60);
+    if (g->j->linkProf)
+    {
+        ppc_ld(c, 11, (s32)offsetof(CxJit, hleRuns), JR_JIT);
+        ppc_addi(c, 11, 11, 1);
+        ppc_std(c, 11, (s32)offsetof(CxJit, hleRuns), JR_JIT);
+    }
+    saved = g->rs;
+    {
+        u32 lr = src_reg(g, G_LR);
+        ppc_rlwinm(c, 3, lr, 0, 0, 29);
+        g->pending = 304;
         exit_to_reg_ret(g, 3, 1);
         g->pending = 0;
     }
@@ -6371,10 +6805,12 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
     CxPpcCode *c = &g->c;
     u64 tStage = j->clock ? j->clock() : 0;
     const u8 *ram = j->sys->bus.ram;
-    u32 n, k, exitStub, nNative = 0, nHelper = 0, nLive = j->staticRegs ? 0 : g->nLiveIn;
+    u32 n, k, nNative = 0, nHelper = 0, nLive = j->staticRegs ? 0 : g->nLiveIn;
     u32 spc = pc, sphys = phys, o = 0;
     u32 bodyWords = 0;
-    u32 tramp0, coldWords = 0, *hotBuf, *coldBuf = NULL;
+    u32 coldWords = 0, *hotBuf, *coldBuf = NULL;
+    s32 exitStub;
+    int ownStub = 0;
     u32 checkAt = 0xFFFFFFFFu, evBranch = 0;
     int coldOverflow = 0;
     CxPpcCode hot;
@@ -6384,14 +6820,17 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
         u32 n, nSeg, segPc[CX_JIT_MAX_SEG], segPhys[CX_JIT_MAX_SEG], segLen[CX_JIT_MAX_SEG], evAt;
     } loopA;
     u32 idleGet = 0;
-    u32 idleLen = idle_loop_len(ram, phys, pc, j->idleCalls, &idleGet);
+    u32 idleLen = j->noIdle ? 0 : idle_loop_len(ram, phys, pc, j->idleCalls, &idleGet);
     u32 cacheReg = 0;
     s32 cacheStep = 0;
     int cacheLoop = !idleLen && j->cacheLoops && is_cache_loop(ram + phys, pc, &cacheReg, &cacheStep);
+    u32 specialPos = 0;
     u32 hleTable = 0;
-    int hleConcat = final && j->hle && (j->hleMask & 1) && !idleLen && !cacheLoop && !j->fpinMask && !j->checkStores &&
+    int hleConcat = final && j->hle && (j->hleMask & 1) && !idleLen && !cacheLoop && !j->fpinMask && j->checkStores != 1 &&
                     (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && hle_concat_match(ram + phys, pc, &hleTable) &&
                     (hleTable & 0x3FFFFFFFu) + 8 <= CX_RAM_ALLOC;
+    int hleM44 = final && j->hle && (j->hleMask & 4194304) && !idleLen && !cacheLoop && !j->fpinMask && j->checkStores != 1 &&
+                 (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && hle_words_match(ram + phys, pc, s_m44, 37);
     int hleThp = final && j->hle && (j->hleMask & 8) && g_cxThpOn && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) &&
                  cx_jit_std_map(j) && phys + 640 <= CX_RAM_SIZE && cx_thp_match(ram + phys, 640);
     int hleThpOld = !hleThp && final && j->hle && (j->hleMask & 8) && g_cxThpOn && !idleLen && !cacheLoop &&
@@ -6402,12 +6841,14 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
     int hleSqrt = final && j->hle && (j->hleMask & 32) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) &&
                   cx_jit_std_map(j) && phys + 137 * 4 <= CX_RAM_SIZE && cx_load_be32(ram + phys) == s_sqrt[0] &&
                   sqrt_match(ram + phys);
+    int hleDiv64 = final && j->hle && (j->hleMask & 32768) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) &&
+                   cx_jit_std_map(j) && phys < CX_RAM_SIZE ? cx_div64_match(ram + phys, CX_RAM_SIZE - phys) : 0;
     s32 yBits = 0, yLock = 0;
     u32 yQueues = 0;
-    const void *rcFn = final && g_cxRecomp && !idleLen && !cacheLoop && !j->checkStores && (j->sys->cpu.msr & CX_MSR_DR) &&
+    const void *rcFn = final && g_cxRecomp && !idleLen && !cacheLoop && j->checkStores != 1 && (j->sys->cpu.msr & CX_MSR_DR) &&
                        cx_jit_std_map(j) ? cx_rc_match(j, ram, phys, pc) : NULL;
     int hleWait = 0;
-    if (final && g_cxWaitLoops && !idleLen && !cacheLoop && !j->checkStores && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) &&
+    if (final && g_cxWaitLoops && !idleLen && !cacheLoop && j->checkStores != 1 && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) &&
         phys + 16 <= CX_RAM_SIZE)
     {
         const CxWaitLoop *w;
@@ -6415,16 +6856,16 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
             hleWait = w->pc == pc && cx_load_be32(ram + phys) == w->words[0] && cx_load_be32(ram + phys + 4) == w->words[1] &&
                       cx_load_be32(ram + phys + 8) == w->words[2] && cx_load_be32(ram + phys + 12) == w->words[3];
     }
-    int hleYield = final && g_cxYieldIdle && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) &&
+    int hleYield = final && (g_cxYieldIdle || j->yieldAuto) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) &&
                    hle_yield_match(ram, phys, pc, &yBits, &yLock, &yQueues);
-    int hlePosMtx = !hleConcat && final && j->hle && (j->hleMask & 2) && !idleLen && !cacheLoop && !j->checkStores &&
+    int hlePosMtx = !hleConcat && final && j->hle && (j->hleMask & 2) && !idleLen && !cacheLoop && j->checkStores != 1 &&
                     (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && j->sys->cpu.fastFpu == 2 &&
                     hle_words_match(ram + phys, pc, s_gxLoadPosMtxImm, 20);
-    int hleTexMtx = !hleConcat && !hlePosMtx && final && j->hle && (j->hleMask & 4) && !idleLen && !cacheLoop && !j->checkStores &&
+    int hleTexMtx = !hleConcat && !hlePosMtx && final && j->hle && (j->hleMask & 4) && !idleLen && !cacheLoop && j->checkStores != 1 &&
                     (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && j->sys->cpu.fastFpu == 2 &&
                     hle_words_match(ram + phys, pc, s_gxLoadTexMtxImm, 45);
     int hleSplit = !hleConcat && !hlePosMtx && !hleTexMtx && final && j->hle && (j->hleMask & 64) && !idleLen && !cacheLoop &&
-                   !j->checkStores && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && j->sys->cpu.fastFpu == 2 &&
+                   j->checkStores != 1 && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && j->sys->cpu.fastFpu == 2 &&
                    phys + 33 * 4 <= CX_RAM_SIZE ? hle_split_match(ram, phys, pc) : -1;
     s8 live[RC_COUNT];
     memcpy(live, g->liveIn, sizeof(live));
@@ -6471,7 +6912,7 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
     g->fpAssumed = j->fpCtx && (j->sys->cpu.msr & CX_MSR_FP);
     g->stdMap = (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j);
     g->codeVm = (j->sys->cpu.msr & CX_MSR_IR) && !(j->sys->cpu.ibat[pc >> CX_BAT_SHIFT] & CX_BAT_VALID);
-    g->fm = j->fastMem && g_cxWindow && j->sys->bus.ram == g_cxWindow && g->stdMap && j->fmTab &&
+    g->fm = j->fastMem && j->sys->bus.ram && (j->sys->bus.ram == g_cxWindow || j->sys->bus.ram == g_cxWindow2) && g->stdMap && j->fmTab &&
             j->fmCount + MAX_SLOW <= j->fmCap;
     g->fmBlock = g->fm;
     g->r1hKeep = j->r1hOn;
@@ -6589,6 +7030,7 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
         ppc_addi(c, 9, 9, 1);
         ppc_std(c, 9, 8, 12);
     }
+    specialPos = c->pos;
     if (cacheLoop && g_cxGpuFlush && (((cx_load_be32(ram + phys) >> 1) & 0x3FF) == 54 || ((cx_load_be32(ram + phys) >> 1) & 0x3FF) == 86))
         emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_flushloop);
     else if (cacheLoop) emit_cache_loop(g, cacheReg, cacheStep, cx_load_be32(ram + phys));
@@ -6602,6 +7044,11 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
     }
     if (hleMemcpy) emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_memcpy);
     if (hleSqrt) emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_sqrt);
+    if (hleDiv64)
+    {
+        static int (*const fns[4])(CxJit *, u32, u32) = { cx_jit_hle_div2u, cx_jit_hle_div2i, cx_jit_hle_mod2u, cx_jit_hle_mod2i };
+        emit_hle_c_ret(g, pc, (u64)(uintptr_t)fns[hleDiv64 - 1]);
+    }
     if (final && j->hle && (j->hleMask & 2048) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && !g_cxWii &&
         phys < CX_RAM_SIZE && cx_load_be32(ram + phys) == 0x7C0802A6u && cx_load_be32(ram + phys + 8) == 0x9421FFE0u)
     {
@@ -6622,9 +7069,91 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
         if (phys + nw * 4 <= CX_RAM_SIZE && cx_load_be32(ram + phys) == lw[0] && hle_words_match(ram + phys, pc, lw, nw))
             emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_loop_g4qskin);
     }
+    if (final && j->hle && (j->hleMask & 65536) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && !g_cxWii)
+    {
+        u32 nw;
+        const u32 *lw = cx_jit_loop_mhemit_words(&nw);
+        u32 k = 0;
+        if (pc - 0x80000000u == phys && phys + nw * 4 <= CX_RAM_SIZE && cx_load_be32(ram + phys) == lw[0])
+            for (k = 1; k < nw && cx_load_be32(ram + phys + 4 * k) == lw[k]; k++) {}
+        if (k == nw && nw) emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_loop_mhemit);
+    }
+    if (final && j->hle && (j->hleMask & 524288) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && !g_cxWii)
+    {
+        u32 nw;
+        const u32 *lw = cx_jit_loop_ggsquad_words(&nw);
+        if (phys + nw * 4 <= CX_RAM_SIZE && cx_load_be32(ram + phys) == lw[0] && hle_words_match(ram + phys, pc, lw, nw))
+            emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_loop_ggsquad);
+    }
+    if (final && j->hle && (j->hleMask & 2097152) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && !g_cxWii &&
+        pc == 0x7F2EA7B0u)
+    {
+        u32 nw;
+        const u32 *lw = cx_jit_loop_barnfind_words(0, &nw);
+        if (phys >= 0x4C && phys - 0x4C + nw * 4 <= CX_RAM_SIZE && hle_words_match(ram + phys - 0x4C, pc - 0x4C, lw, nw))
+            emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_loop_barnfind);
+    }
+    if (final && j->hle && (j->hleMask & 1048576) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && !g_cxWii)
+    {
+        u32 nw, hd, v;
+        const u32 *lw;
+        for (v = 0; (lw = cx_jit_loop_criyuv_words(v, &nw, &hd)) != NULL; v++)
+            if (pc - 0x80000000u == phys && phys >= hd && phys - hd + nw * 4 <= CX_RAM_SIZE && cx_load_be32(ram + phys) == lw[hd / 4] &&
+                cx_jit_criyuv_match(ram + phys - hd, v))
+            {
+                emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_loop_g8syuv);
+                break;
+            }
+    }
+    if (final && j->hle && (j->hleMask & 262144) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && !g_cxWii)
+    {
+        u32 nw;
+        const u32 *lw = cx_jit_loop_mhskin_words(&nw);
+        if (pc - 0x80000000u == phys && phys + nw * 4 <= CX_RAM_SIZE && cx_load_be32(ram + phys) == lw[0] && cx_load_be32(ram + phys + 4) == lw[1] &&
+            cx_load_be32(ram + phys + 8) == lw[2])
+            emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_loop_mhskin);
+    }
+    if (final && j->hle && (j->hleMask & 131072) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && !g_cxWii)
+    {
+        u32 nw;
+        const u32 *lw = cx_jit_loop_ggsbox_words(&nw);
+        if (phys + nw * 4 <= CX_RAM_SIZE && cx_load_be32(ram + phys) == lw[0] && hle_words_match(ram + phys, pc, lw, nw))
+            emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_loop_ggsbox);
+    }
+    if (final && j->hle && (j->hleMask & (8192 | 16384)) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && !g_cxWii)
+    {
+        static int (*const fn[4])(CxJit *, u32, u32) = { cx_jit_hle_loop_wrwater_v, cx_jit_hle_loop_wrwater_h, cx_jit_hle_loop_wrwater_d,
+                                                         cx_jit_hle_loop_wrwater_i };
+        u32 first = cx_load_be32(ram + phys);
+        int pass;
+        for (pass = 0; pass < 4; pass++)
+        {
+            u32 nw;
+            const u32 *lw = cx_jit_loop_wrwater_words(pass, &nw);
+            if (!(j->hleMask & (pass == 3 ? 16384u : 8192u))) continue;
+            if (first == lw[0] && phys + nw * 4 <= CX_RAM_SIZE && hle_words_match(ram + phys, pc, lw, nw))
+            {
+                emit_hle_c(g, pc, (u64)(uintptr_t)fn[pass]);
+                break;
+            }
+        }
+    }
     if (final && j->hle && g_cxDrawSkip && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && !g_cxWii &&
         phys + 21 * 4 <= CX_RAM_SIZE && cx_load_be32(ram + phys + 12) == s_fpcDwHandler[3] && drawskip_match(ram + phys, pc))
         emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_drawskip);
+    if (final && j->hle && (g_cxDrawFn || g_cxDrawFnPc) && !j->secondary && !idleLen && !cacheLoop && phys + 4 <= CX_RAM_SIZE &&
+        (g_cxDrawFnPc ? pc == g_cxDrawFnPc : drawfn_match(ram, phys)))
+        emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_drawskip);
+    if (final && g_cxCore2On && !idleLen && !cacheLoop)
+    {
+        int kind = cx_core2_hook_kind(j, pc);
+        if (kind == 1) emit_hle_c_ret(g, pc, (u64)(uintptr_t)cx_jit_hle_core2);
+        else if (kind) emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_core2);
+    }
+    if (final && g_cxSplitOn && !idleLen && !cacheLoop && cx_split_hook_kind(j, pc))
+        emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_split);
+    if (final && g_cxPhaseN && !j->secondary && !idleLen && !cacheLoop && cx_jit_phasemark_pc(pc))
+        emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_phasemark);
     if (final && g_cxSkipFn[0] && !idleLen && !cacheLoop &&
         (pc == g_cxSkipFn[0] || pc == g_cxSkipFn[1] || pc == g_cxSkipFn[2] || pc == g_cxSkipFn[3]))
         emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_skipfn);
@@ -6645,9 +7174,11 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
         emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_yield);
     }
     if (hleConcat) emit_hle_concat(g, hleTable, 51);
+    else if (hleM44) emit_hle_m44(g);
     else if (hlePosMtx) emit_hle_loadmtx(g, 20, 0);
     else if (hleTexMtx) emit_hle_loadmtx(g, 29, 1);
     else if (hleSplit >= 0) emit_hle_split(g, hleSplit == HLE_SPLIT_TEX ? 40 : 28, hleSplit);
+    if (final) b->special = idleLen || cacheLoop || c->pos != specialPos;
     g->loopMode = final && j->loopCopy && !idleLen && !cacheLoop && !j->noChain ? 1 : 0;
     if (j->clock) { u64 tN = j->clock(); j->stats.cpTicks[final ? 1 : 0][0] += tN - tStage; tStage = tN; }
     for (;;)
@@ -6854,10 +7385,12 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
         if (t->indirect) exit_to_reg(g, 3);
         else exit_to(g, t->target);
     }
-    tramp0 = c->pos;
     for (k = 0; k < g->nSlow; k++)
     {
+        g->slow[k].trampAt = 0xFFFFFFFFu;
+        if (g->slow[k].fm && (j->dense & CX_JIT_DENSE_FMSTUB) && j->memSize <= CX_JIT_MAX_MEM) continue;
         if (!g->slow[k].fm) ppc_patch_here(c, g->slow[k].branchAt);
+        g->slow[k].trampAt = c->pos;
         ppc_put(c, 0x48000000u);
     }
     b->idle = ended && idleLen && ((g->nSeg == 1 && !idleGet && n == idleLen) ||
@@ -6865,9 +7398,23 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
     b->idleCall = b->idle && idleGet;
     if (final && b->idleCall) j->stats.idleCallLoops++;
 
-    exitStub = c->pos;
+    exitStub = (s32)c->pos;
+    if ((j->dense & CX_JIT_DENSE_EXITSTUB) && !b->idle && j->exitStubAt != 0xFFFFFFFFu)
+    {
+        s32 at0 = (s32)(((u8 *)c->buf - j->mem) / 4), to = (s32)j->exitStubAt - at0;
+        int ok = 1;
+        for (k = 0; k < g->nExits && ok; k++)
+        {
+            u32 at = g->exits[k] & ~EXIT_R3;
+            s32 off = (to + ((g->exits[k] & EXIT_R3) ? 1 : 0) - (s32)at) * 4;
+            if ((c->buf[at] >> 26) == 16 && (off < -32768 || off > 32767)) ok = 0;
+        }
+        if (ok) exitStub = to;
+    }
+    if (exitStub == (s32)c->pos)
     {
         s32 off = (s32)((u8 *)(b->idle ? j->rtExitSlow : j->rtExit) - (u8 *)(c->buf + c->pos));
+        ownStub = !b->idle;
         ppc_put(c, 0x48000000u | ((u32)off & 0x03FFFFFCu));
         off = (s32)((u8 *)(b->idle ? j->rtExitSlowR3 : j->rtExitR3) - (u8 *)(c->buf + c->pos));
         ppc_put(c, 0x48000000u | ((u32)off & 0x03FFFFFCu));
@@ -6903,7 +7450,7 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
     for (k = 0; k < g->nExits; k++)
     {
         u32 at = g->exits[k] & ~EXIT_R3;
-        s32 off = (s32)(exitStub + ((g->exits[k] & EXIT_R3) ? 1 : 0) - at) * 4;
+        s32 off = (exitStub + ((g->exits[k] & EXIT_R3) ? 1 : 0) - (s32)at) * 4;
         if ((c->buf[at] >> 26) == 16)
         {
             if (off < -32768 || off > 32767) c->overflow = 1;
@@ -6924,9 +7471,11 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
         CxJitSlowDesc d;
         CxJitSlowMap mp;
         u32 i, dkind, dmap;
+        s->coldAt = (u32)((u8 *)(c->buf + c->pos) - j->mem) / 4;
+        if (s->trampAt != 0xFFFFFFFFu)
         {
-            s32 off = (s32)((u8 *)(c->buf + c->pos) - (u8 *)(hotBuf + tramp0 + k));
-            hotBuf[tramp0 + k] = 0x48000000u | ((u32)off & 0x03FFFFFCu);
+            s32 off = (s32)((u8 *)(c->buf + c->pos) - (u8 *)(hotBuf + s->trampAt));
+            hotBuf[s->trampAt] = 0x48000000u | ((u32)off & 0x03FFFFFCu);
         }
         if (s->fifoFix)
         {
@@ -6979,6 +7528,12 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
         {
             u32 src = s->l1Kind == 1 ? 3 : s->l1Reg, notL1, l1At = c->pos;
             s32 off;
+            if (j->diag && s->l1Kind == 1)
+            {
+                ppc_ld(c, 4, (s32)offsetof(CxJit, l1StubRuns), JR_JIT);
+                ppc_addi(c, 4, 4, 1);
+                ppc_std(c, 4, (s32)offsetof(CxJit, l1StubRuns), JR_JIT);
+            }
             ppc_rlwinm(c, 0, src, 15, 17, 31);
             ppc_cmplwi(c, 0, 0, 0xE0000000u >> 17);
             notL1 = ppc_bc_fwd(c, 4, 0, PPC_EQ);
@@ -6994,6 +7549,12 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
                 ppc_rlwinm(c, 0, 3, 0, 20, 31);
                 ppc_cmplwi(c, 0, 0, 0xFF8);
                 nearEnd = ppc_bc_fwd(c, 12, 0, PPC_GT);
+                if (j->diag)
+                {
+                    ppc_ld(c, 4, (s32)offsetof(CxJit, vmStubRuns), JR_JIT);
+                    ppc_addi(c, 4, 4, 1);
+                    ppc_std(c, 4, (s32)offsetof(CxJit, vmStubRuns), JR_JIT);
+                }
                 load_ptr(c, 4, (s32)offsetof(CxJit, vmTab), JR_JIT);
                 ppc_rlwinm(c, 0, 3, 22, 10, 29);
                 ppc_lwzx(c, 4, 4, 0);
@@ -7180,6 +7741,7 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
     for (k = 1; k < g->nSeg; k++)
     {
         b->segPhys[k - 1] = g->segPhys[k];
+        b->segPc[k - 1] = g->segPc[k];
         b->segInsns[k - 1] = g->segLen[k];
     }
     if (b->nSeg) j->stats.followed += b->nSeg;
@@ -7206,7 +7768,7 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
         if (!s->fm || j->fmCount >= j->fmCap) continue;
         j->fmTab[4 * j->fmCount] = base + s->branchAt;
         j->fmTab[4 * j->fmCount + 1] = base + s->resumeAt;
-        j->fmTab[4 * j->fmCount + 2] = base + tramp0 + k;
+        j->fmTab[4 * j->fmCount + 2] = s->trampAt != 0xFFFFFFFFu ? base + s->trampAt : s->coldAt;
         j->fmTab[4 * j->fmCount + 3] = s->gpc;
         j->fmCount++;
     }
@@ -7217,6 +7779,7 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
         if (coldWords) j->flushIcache(coldBuf, coldWords * 4);
         if (j->clock) j->stats.ticksIcache += j->clock() - tf;
     }
+    if (ownStub) j->exitStubAt = (u32)((u8 *)c->buf - j->mem) / 4 + (u32)exitStub;
     j->memUsed += (c->pos * 4 + 15) & ~15u;
     j->memUsed += j->gapWords * 4;
     j->coldUsed += (coldWords * 4 + 15) & ~15u;
@@ -7234,9 +7797,12 @@ static CxJitBlock *jit_compile(CxJit *j, u32 pc, u32 phys);
 CxJitBlock *cx_jit_compile(CxJit *j, u32 pc, u32 phys)
 {
     CxJitBlock *b;
+    void (*lock)(CxJit *, int) = g_cxJitLock;
+    if (lock) lock(j, 1);
     g_cxJitCompiling = 1;
     b = jit_compile(j, pc, phys);
     g_cxJitCompiling = 0;
+    if (lock) lock(j, 0);
     return b;
 }
 
@@ -7252,10 +7818,28 @@ static CxJitBlock *jit_compile(CxJit *j, u32 pc, u32 phys)
     gen.nLiveIn = 0;
     int n0, n1;
     u64 t0 = j->clock ? j->clock() : 0, t1, t2;
+    s_nBackKnow = 0;
+    s_backOff = 0;
     n0 = compile_pass(j, b, &gen, pc, phys, 0, 0);
     t1 = j->clock ? j->clock() : 0;
-    n1 = n0 < 0 ? -1 : compile_pass(j, b, &gen, pc, phys, 1, (u32)n0);
-    if (n1 >= 0 && gen.caNeed && (u32)n1 <= gen.caNeed) n1 = compile_pass(j, b, &gen, pc, phys, 1, 0);
+    {
+        u32 caLen = n0 < 0 ? 0 : (u32)n0;
+        int tries = 0;
+        s_backBad = 0;
+        n1 = n0 < 0 ? -1 : compile_pass(j, b, &gen, pc, phys, 1, caLen);
+        for (;;)
+        {
+            if (n1 >= 0 && s_backBad)
+            {
+                if (++tries >= 2) s_backOff = 1;
+                j->stats.joinKnowRetries++;
+            }
+            else if (n1 >= 0 && caLen && gen.caNeed && (u32)n1 <= gen.caNeed) caLen = 0;
+            else break;
+            s_backBad = 0;
+            n1 = compile_pass(j, b, &gen, pc, phys, 1, caLen);
+        }
+    }
     t2 = j->clock ? j->clock() : 0;
     j->stats.ticksPass0 += t1 - t0;
     j->stats.ticksPass1 += t2 - t1;

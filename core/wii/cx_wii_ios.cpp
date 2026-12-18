@@ -9,6 +9,7 @@
 
 #include "../common/cx_log.h"
 #include "../hw/cx_hw.h"
+#include "../hw/cx_dvd_model.h"
 #include "../system/cx_diag.h"
 
 enum
@@ -19,6 +20,7 @@ enum
     NO_REPLY = 0x7FFFFFFF,
     FDS = 32,
     DEFAULT_DELAY = 4000
+    , STUB_DELAY = 48000
 };
 
 enum DevKind { DEV_NONE = 0, DEV_FILE, DEV_FS, DEV_ES, DEV_DI, DEV_STM_IMM, DEV_STM_EVENT, DEV_BT, DEV_STUB };
@@ -124,7 +126,7 @@ static int dev_kind(const char *p)
 {
     static const char *stubs[] = { "/dev/usb/oh1", "/dev/net/kd/request", "/dev/net/kd/time", "/dev/net/ncd/manage",
                                    "/dev/net/ip/top", "/dev/net/wd/command", "/dev/sha", "/dev/aes", "/dev/usb/kbd",
-                                   "/dev/usb/hid", "/dev/usb/ven", "/dev/usb/oh0", "/dev/sdio/slot0", "/dev/wl0",
+                                   "/dev/usb/hid", "/dev/usb/ven", "/dev/usb/oh0", "/dev/sdio/slot0", "/dev/sdio/slot1", "/dev/wl0",
                                    "/dev/usb/oh1/57e/305", "/dev/net/ssl", "/dev/listen", "/dev/dolphin", NULL };
     int i;
     if (!strcmp(p, "/dev/fs")) return DEV_FS;
@@ -150,6 +152,18 @@ static s32 do_open(CxSystem *s, u32 addr)
     if (kind == DEV_NONE)
     {
         note("open (unknown device)", path, mode, 0, 0);
+        {
+            u32 sp = s->cpu.gpr[1], k;
+            char buf[200];
+            int len = _snprintf(buf, sizeof(buf), "lr %08X:", s->cpu.lr);
+            for (k = 0; k < 10 && (sp & 0xFE000000u) == 0x80000000u && len < (int)sizeof(buf) - 10; k++)
+            {
+                len += _snprintf(buf + len, sizeof(buf) - len, " %08X", rd(s, sp + 4));
+                sp = rd(s, sp);
+            }
+            buf[sizeof(buf) - 1] = 0;
+            if (s_logged < 300) CX_INFO("[ios]   called from %s", buf);
+        }
         return IOS_ENOENT;
     }
     if (kind == DEV_FILE)
@@ -488,14 +502,18 @@ static s32 es_ioctlv(CxSystem *s, u32 req, u32 nIn, u32 nIo, u32 vec)
 }
 
 int g_cxWiiDiTiming = 1;
-static u32 s_diDelay;
+static u32 s_diDelay, s_diBytes;
 
-static void di_time(u32 len)
+static void di_time(CxSystem *s, u64 pos, u32 len)
 {
     u64 d;
     if (!g_cxWiiDiTiming) return;
-    d = (u64)g_cxCpuHz / 2000 + (u64)len * g_cxCpuHz / 8000000;
+    if (g_cxDiscSpeed)
+        d = cx_dvd_model_read(s->cpu.cycles, cx_hz(), pos, len, 1, g_wii.partInfo.dataOffset);
+    else
+        d = (u64)g_cxCpuHz / 2000 + (u64)len * g_cxCpuHz / 8000000;
     s_diDelay = d > 0x7FFFFFFF ? 0x7FFFFFFF : (u32)d;
+    s_diBytes = len;
 }
 
 static s32 di_read(CxSystem *s, u32 in, u32 out, u32 outSize, int raw)
@@ -527,7 +545,7 @@ static s32 di_read(CxSystem *s, u32 in, u32 out, u32 outSize, int raw)
     else
     {
         if (!g_wii.partOpen || cx_disc_read(g_wii.part, pos, mem(s, out), len)) return 0x20;
-        di_time(len);
+        di_time(s, pos, len);
         if (g_cxIosLog) CX_INFO("[ios] di Read %llX, %u bytes to %08X", (unsigned long long)pos, len, out);
     }
     cx_bus_code_written(&s->bus, out & g_cxRamMask, len);
@@ -704,7 +722,11 @@ static s32 execute(CxSystem *s, u32 addr, u32 *delay)
             s32 r;
             s_diDelay = 0;
             r = di_ioctl(s, req, in, inSize, out, outSize);
-            if (s_diDelay) *delay = s_diDelay;
+            if (s_diDelay)
+            {
+                *delay = s_diDelay;
+                cx_wii_ipc_disc_read(s, addr, s_diBytes);
+            }
             return r;
         }
         case DEV_FILE:
@@ -731,6 +753,8 @@ static s32 execute(CxSystem *s, u32 addr, u32 *delay)
         }
         note("ioctl", d->name, req, in, out);
         if (!strncmp(d->name, "/dev/net/kd/", 12)) return kd_ioctl(s, d->name[12] == 't', req, in, out, outSize);
+        if (!strcmp(d->name, "/dev/usb/kbd") && req == 0) return NO_REPLY;
+        if (d->kind == DEV_STUB) *delay = STUB_DELAY;
         return IOS_OK;
     }
     case IPC_IOCTLV:

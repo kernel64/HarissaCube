@@ -18,7 +18,11 @@ extern int g_gxBatchMax, g_gxBatchSkip;
 extern int g_gxLogBatch;
 extern int g_gxClearQuad;
 extern int g_gxCopyWhite, g_gxCopyNoClear;
+extern int g_gxCopyPart;
+extern int g_gxXfbStride;
+extern int g_gxViCrop;
 extern int g_gxOnePs;
+extern int g_gxZResolve;
 extern int g_gxNoPix;
 extern int g_gxTexLowMb;
 extern int g_gxXfbFilter;
@@ -58,6 +62,7 @@ struct XbGxView
 void xb_gx_set_view(const XbGxView *v);
 
 extern int g_gxCopyRam;
+extern u32 g_gxCopyLive;
 void xb_gx_copies_to_ram(XbGx *x);
 
 int xb_gx_test_readback(XbGx *x, u32 w, u32 h, u32 *argb, u32 *depth);
@@ -70,6 +75,8 @@ struct XbGxStats
 {
     u32 draws, drawCalls, vertices, shaderCompiles, shaderFails, textureUploads, efbCopies, xfbCopies, presents;
     u32 efbCopyHits;
+    u32 efbCopyParts;
+    u32 efbCopyDepth;
     u32 dlcPauses;
     u32 dlcStores, dlcStoreKB, dlcStoreIdx, dlcStrides;
     u32 dlcFullV, dlcFullI, dlcTooBig;
@@ -82,6 +89,7 @@ struct XbGxStats
     u64 tFlushed;
     u64 tBegin, tFill, tEnd, callBytes;
     u32 fenceProbes, fenceDone;
+    u32 upSplits;
     u32 breaks[12];
     u32 merged, mergeFail[5];
     u32 keyDiff[11];

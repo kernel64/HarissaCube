@@ -69,6 +69,7 @@ static void render_audio(CxSystem *s)
 {
     CxZelda *z = &s->dsp.zelda;
     if (!rendering(z)) return;
+    cx_zelda_render_check(s);
     while (z->curFrame < z->reqFrames)
     {
         u32 voices = z->voicesPerFrame < 256 * 16 ? z->voicesPerFrame : 256 * 16;

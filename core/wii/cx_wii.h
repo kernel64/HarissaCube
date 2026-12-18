@@ -16,12 +16,19 @@ void cx_wii_event(CxSystem *s);
 void cx_wii_bt_field(CxSystem *s);
 extern int g_cxWiimoteSideways;
 extern int g_cxWiiMplus;
+extern int g_cxWiiShake;
+void cx_wii_shake_test(const u8 *held, u8 *acc, u32 n);
+extern int g_cxWiiTiltDeg;
+extern int g_cxWiiTiltPad[4];
+void cx_wii_tilt_test(int sideways, const s16 *tx, const s16 *ty, u16 *acc, u32 n);
 extern int g_cxWiiGyroMap;
 struct CxWiiInput;
 extern CxWiiInput g_cxWiiIn[4];
 extern int g_cxWiiExt[4];
+extern int g_cxWiiPtrAbs[4];
 void cx_wii_speaker_mix(s32 *lr, int frames, u32 rate);
 extern int g_cxWiiWidescreen, g_cxWiiLanguage;
+extern int g_cxWiiE60;
 struct CxWiiStatePart
 {
     void *p;

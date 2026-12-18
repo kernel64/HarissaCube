@@ -29,6 +29,7 @@ void cx_wii_ipc_boot_done(CxSystem *s);
 void cx_wii_ipc_reply(CxSystem *s, u32 addr, s32 result, u32 delay);
 
 s32 cx_wii_ios_execute(CxSystem *s, u32 addr, u32 *delay);
+void cx_wii_ipc_disc_read(CxSystem *s, u32 addr, u32 bytes);
 void cx_wii_ios_reset(void);
 void cx_wii_es_set_tmd(const u8 *tmd, u32 size);
 void cx_wii_es_set_ticket(const u8 *tik);
@@ -52,7 +53,7 @@ s32 cx_wii_bt_ioctlv(CxSystem *s, u32 addr, u32 req, u32 nIn, u32 nIo, u32 vec);
 int cx_wii_disc_to_ram(CxSystem *s, u64 offset, u32 ramAddr, u32 len);
 
 int cx_wii_nand_put(const char *path, const void *data, u32 size, int keep);
-void cx_wii_nand_defaults(void);
+void cx_wii_nand_defaults(int ntsc);
 int cx_wii_nand_host(const char *path, char *out, u32 outSize);
 int cx_wii_nand_mkdirs(const char *hostPath);
 enum { CX_NAND_NONE = 0, CX_NAND_FILE = 1, CX_NAND_DIR = 2 };

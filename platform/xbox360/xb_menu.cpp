@@ -163,7 +163,8 @@ void UiMenuNavigate(UiMenu *m, WORD down)
     if (down & XINPUT_GAMEPAD_DPAD_DOWN) m->sel = (m->sel + 1) % m->count;
 }
 
-enum { S_CPU = 0, S_AUDIO, S_FPS, S_DEBUG, S_GRAPHICS, S_CONTROLS, S_LANGUAGE, S_ART_DL, S_ART_ALL, S_SAVE_ALL };
+enum { S_CPU = 0, S_CLOCK, S_RTSKIP, S_AUDIO, S_FPS, S_DEBUG, S_LOG, S_GRAPHICS, S_CONTROLS, S_LANGUAGE, S_VIEW, S_ART_DL, S_ART_ALL, S_DISC,
+       S_SAVE_ALL };
 enum { G_PRESET = 0, G_FORMAT, G_ZOOM, G_POSX, G_POSY, G_RESET, G_BRIGHT, G_VSYNC, G_FPS30, G_TEXFILTER, G_SMOOTH, G_FXAA, G_SHARPEN, G_BLUR,
        G_SCREEN, G_BACK };
 static int s_gRow[UI_MENU_MAX];
@@ -262,14 +263,21 @@ static void settings_values(UiMenu *m, const Config *c)
         static const int fps[4] = { T_OFF, T_FPS_ONLY, T_FPS_CPU, T_FPS_ALL };
         int i, custom = 0, pr = current_preset(c);
         sprintf(m->value[S_CPU], "< %s >", Tr(c->jit ? T_RECOMPILER : T_INTERPRETER));
+        if (c->cpuClock > 0) sprintf(m->value[S_CLOCK], "< %d%% >", c->cpuClock);
+        else sprintf(m->value[S_CLOCK], "< %s >", Tr(T_AUTO));
+        if (c->rtSkip > 0) sprintf(m->value[S_RTSKIP], "< %d/%d >", c->rtSkip, c->rtSkip + 1);
+        else sprintf(m->value[S_RTSKIP], "< %s >", Tr(c->rtSkip < 0 ? T_AUTO : T_OFF));
         sprintf(m->value[S_AUDIO], "< %d ms >", c->audioMs);
         sprintf(m->value[S_FPS], "< %s >", Tr(fps[c->showFps < 0 || c->showFps > 3 ? 0 : c->showFps]));
         sprintf(m->value[S_DEBUG], "< %s >", onoff(c->debugPanel));
+        sprintf(m->value[S_LOG], "< %s >", Tr(c->logMode == 1 ? T_LOG_ERRORS : c->logMode == 2 ? T_OFF : T_LOG_FULL));
         strcpy(m->value[S_GRAPHICS], pr < 0 ? Tr(T_CUSTOM) : Tr(s_presets[pr].name));
         for (i = 0; i < 4; i++) custom |= !cx_padmap_is_default(&c->padMap[i]);
         strcpy(m->value[S_CONTROLS], Tr(custom ? T_CUSTOM : T_DEFAULT));
         sprintf(m->value[S_LANGUAGE], "< %s >", Tr(T_LANG_NAME));
+        sprintf(m->value[S_VIEW], "< %s >", Tr(c->listView == 1 ? T_VIEW_LIST : T_VIEW_COVERS));
         sprintf(m->value[S_ART_DL], "< %s >", onoff(c->artDownload));
+        sprintf(m->value[S_DISC], "< %s >", Tr(c->discSpeed ? T_DISC_ACCURATE : T_DISC_FAST));
     }
 }
 
@@ -278,14 +286,19 @@ static void settings_main(UiMenu *m, const Config *c)
     s_graphicsPage = 0;
     UiMenuClear(m, Tr(s_perGame ? T_SETTINGS : T_SETTINGS_ALL), Tr(T_FOOT_SELECT));
     UiMenuAdd(m, Tr(T_CPU_NEXT), "");
+    UiMenuAdd(m, Tr(T_CPU_CLOCK), "");
+    UiMenuAdd(m, Tr(T_RTSKIP), "");
     UiMenuAdd(m, Tr(T_AUDIO_MARGIN), "");
     UiMenuAdd(m, Tr(T_SHOW_FPS), "");
     UiMenuAdd(m, Tr(T_DEBUG_MODE), "");
+    UiMenuAdd(m, Tr(T_LOG), "");
     UiMenuAdd(m, Tr(T_GRAPHICS), "");
     UiMenuAdd(m, Tr(T_CONTROLS), "");
     UiMenuAdd(m, Tr(T_LANGUAGE), "");
+    UiMenuAdd(m, Tr(T_GAMES_VIEW), "");
     UiMenuAdd(m, Tr(T_ART_DOWNLOADS), "");
     UiMenuAdd(m, Tr(T_ART_ALL), "");
+    UiMenuAdd(m, Tr(T_DISC_SPEED), "");
     UiMenuAdd(m, Tr(T_SAVE_ALL), "");
     if (s_perGame) UiMenuAdd(m, Tr(T_SAVE_GAME), "");
     UiMenuAdd(m, Tr(T_BACK), "");
@@ -329,7 +342,7 @@ static void settings_graphics_keep(UiMenu *m, const Config *c, int keep)
 
 static void settings_graphics(UiMenu *m, const Config *c) { settings_graphics_keep(m, c, -1); }
 
-enum { C_STICK = 64, C_CSTICK, C_INVERT, C_DEAD, C_RANGE, C_RUMBLE, C_RESET, C_BACK, C_EXT, C_ORIENT, C_POINTER, C_NSTICK };
+enum { C_STICK = 64, C_CSTICK, C_INVERT, C_DEAD, C_RANGE, C_RUMBLE, C_RESET, C_BACK, C_EXT, C_ORIENT, C_POINTER, C_NSTICK, C_PTRMODE, C_TILT };
 #define C_COUNT 20
 static int ctl_is_button(int item) { return item < 64; }
 #define CAPTURE_MS 5000
@@ -397,12 +410,15 @@ static void wii_layout(void)
         wii_add(CX_WII_NC, 1, 4);
         wii_add(CX_WII_NZ, 1, 5);
         wii_add(CX_WII_NSHAKE, 1, 6);
+        wii_add(C_RUMBLE, 1, 7);
+        wii_add(C_TILT, 0, 8);
         wii_add(C_EXT, 2, 0);
         wii_add(C_POINTER, 2, 1);
-        wii_add(C_NSTICK, 2, 2);
-        wii_add(C_RUMBLE, 2, 3);
-        wii_add(C_RESET, 2, 4);
-        wii_add(C_BACK, 2, 5);
+        wii_add(C_PTRMODE, 2, 2);
+        wii_add(C_INVERT, 2, 3);
+        wii_add(C_NSTICK, 2, 4);
+        wii_add(C_RESET, 2, 5);
+        wii_add(C_BACK, 2, 6);
         return;
     }
     wii_add(C_RUMBLE, 1, 5);
@@ -411,6 +427,9 @@ static void wii_layout(void)
     wii_add(C_EXT, 2, 0);
     wii_add(C_ORIENT, 2, 1);
     wii_add(C_POINTER, 2, 2);
+    wii_add(C_PTRMODE, 2, 3);
+    wii_add(C_INVERT, 2, 4);
+    wii_add(C_TILT, 2, 5);
 }
 
 static int ctl_count(void)
@@ -661,6 +680,7 @@ static int controls_input(UiMenu *m, Config *c, WORD down)
             for (i = 0; i < m->count; i++)
                 if (ctl_item(i) == C_EXT) m->sel = i;
         }
+        else if (item == C_PTRMODE) map->ptrAbs = !map->ptrAbs;
         else if (item == C_ORIENT)
         {
             c->wiiSideways = !c->wiiSideways;
@@ -668,7 +688,7 @@ static int controls_input(UiMenu *m, Config *c, WORD down)
         }
         else
         {
-            int *v = item == C_POINTER ? &map->stick : &map->cstick, k = 0;
+            int *v = item == C_POINTER ? &map->stick : item == C_TILT ? &map->tilt : &map->cstick, k = 0;
             while (k < 3 && sticks[k] != *v) k++;
             *v = sticks[(k + dir + 3) % 3];
         }
@@ -756,6 +776,7 @@ static void ctl_value_text(int item, const CxPadMap *map, char *out)
     const char *sticks[CX_STICK_COUNT] = { Tr(T_STICK_LEFT), Tr(T_STICK_RIGHT), Tr(T_STICK_DPAD), Tr(T_OFF) };
     const char *inverts[4] = { Tr(T_OFF), "X", "Y", Tr(T_X_AND_Y) };
     if (item == C_RUMBLE) sprintf(out, "< %s >", onoff(s_ctl.c ? s_ctl.c->rumble : 1));
+    else if (item == C_PTRMODE) sprintf(out, "< %s >", Tr(map->ptrAbs ? T_ABSOLUTE : T_RELATIVE));
     else if (item == C_ORIENT)
         sprintf(out, "< %s >", Tr(!s_ctl.c || s_ctl.c->wiiSideways ? T_SIDEWAYS : T_UPRIGHT));
     else if (item == C_EXT)
@@ -764,9 +785,9 @@ static void ctl_value_text(int item, const CxPadMap *map, char *out)
         if (s_ctl.c && s_ctl.c->wiiExtAuto[s_ctl.player]) sprintf(out, "< %s: %s >", Tr(T_AUTO), Tr(names[ctl_ext()]));
         else sprintf(out, "< %s >", Tr(names[ctl_ext()]));
     }
-    else if (item == C_POINTER || item == C_NSTICK)
+    else if (item == C_POINTER || item == C_NSTICK || item == C_TILT)
     {
-        int v = item == C_POINTER ? map->stick : map->cstick;
+        int v = item == C_POINTER ? map->stick : item == C_TILT ? map->tilt : map->cstick;
         sprintf(out, "< %s >", Tr(v == CX_STICK_LEFT ? T_STICK_LEFT : v == CX_STICK_RIGHT ? T_STICK_RIGHT : T_OFF));
     }
     else if (item == C_STICK) sprintf(out, "< %s >", sticks[map->stick >= 0 && map->stick < CX_STICK_COUNT ? map->stick : 0]);
@@ -1162,7 +1183,8 @@ static void controls_draw(const UiMenu *m)
         {
             static const int labels[] = { T_MAIN_STICK, T_C_STICK, T_INVERT, T_DEAD_ZONE, T_SENSITIVITY, T_RUMBLE_GC, T_RESET_DEFAULT, T_BACK };
             int label = item == C_ORIENT ? T_ORIENTATION : item == C_EXT ? T_EXTENSION : item == C_POINTER ? T_POINTER
-                      : item == C_NSTICK ? T_NUNCHUK_STICK : labels[item - C_STICK];
+                      : item == C_NSTICK ? T_NUNCHUK_STICK : item == C_PTRMODE ? T_POINTER_MODE : item == C_TILT ? T_TILT
+                      : labels[item - C_STICK];
             UiText(s ? UI_BOLD : UI_REGULAR, 20, cx + 24, cy, s ? UI_COL_TEXT : UI_COL_TEXT2, Tr(label), UI_LEFT);
             ctl_value_text(item, map, buf);
             if (buf[0]) draw_value(cx + CTL_COLW - 18, cy, buf, s);
@@ -1311,12 +1333,32 @@ int SettingsInput(UiMenu *m, Config *c, int perGame, WORD down)
         controls_open(m, c);
         return SET_NONE;
     }
-    if (m->sel <= S_DEBUG && (dir || (down & XINPUT_GAMEPAD_A)))
+    if (m->sel <= S_LOG && (dir || (down & XINPUT_GAMEPAD_A)))
     {
         if (!dir) dir = 1;
         switch (m->sel)
         {
         case S_CPU: c->jit = !c->jit; break;
+        case S_CLOCK:
+        {
+            static const int steps[9] = { 0, 100, 90, 80, 70, 60, 50, 40, 30 };
+            int k = 0;
+            if (c->cpuClock)
+            {
+                k = 1;
+                while (k < 8 && steps[k] > c->cpuClock) k++;
+            }
+            if (c->cpuClock == steps[k]) k = (k + dir + 9) % 9;
+            c->cpuClock = steps[k];
+            break;
+        }
+        case S_RTSKIP:
+        {
+            int k = (c->rtSkip < 0 ? 1 : c->rtSkip > 0 ? 2 : 0) + dir;
+            k = (k + 3) % 3;
+            c->rtSkip = k == 1 ? -1 : k == 2 ? 1 : 0;
+            break;
+        }
         case S_AUDIO:
             c->audioMs += dir * 50;
             if (c->audioMs < 50) c->audioMs = 50;
@@ -1324,12 +1366,28 @@ int SettingsInput(UiMenu *m, Config *c, int perGame, WORD down)
             break;
         case S_FPS: c->showFps = ((c->showFps < 0 || c->showFps > 3 ? 0 : c->showFps) + dir + 4) % 4; break;
         case S_DEBUG: c->debugPanel = !c->debugPanel; break;
+        case S_LOG:
+            c->logMode = ((c->logMode < 0 || c->logMode > 2 ? 0 : c->logMode) + dir + 3) % 3;
+            if (s_langPath[0] && !ConfigWriteKey(s_langPath, "log", ConfigLogName(c->logMode))) CX_WARN("[menu] cannot write %s", s_langPath);
+            break;
         }
+        changed = 1;
+    }
+    if (m->sel == S_VIEW && (dir || (down & XINPUT_GAMEPAD_A)))
+    {
+        c->listView = !c->listView;
+        if (s_langPath[0] && !ConfigWriteKey(s_langPath, "view", ConfigViewName(c->listView))) CX_WARN("[menu] cannot write %s", s_langPath);
+        CX_INFO("[menu] games list view: %s", ConfigViewName(c->listView));
         changed = 1;
     }
     if (m->sel == S_ART_DL && (dir || (down & XINPUT_GAMEPAD_A)))
     {
         c->artDownload = !c->artDownload;
+        changed = 1;
+    }
+    if (m->sel == S_DISC && (dir || (down & XINPUT_GAMEPAD_A)))
+    {
+        c->discSpeed = !c->discSpeed;
         changed = 1;
     }
     if (m->sel == S_ART_ALL && (down & XINPUT_GAMEPAD_A))

@@ -283,6 +283,7 @@ void cx_wiimap_default(CxPadMap *m, int sideways)
     m->src[CX_WII_CC_RIGHT] = BIT(CX_SRC_DRIGHT);
     m->stick = CX_STICK_RIGHT;
     m->cstick = CX_STICK_LEFT;
+    m->tilt = CX_STICK_NONE;
     m->deadzone = CX_PAD_DEADZONE_DEFAULT;
     m->range = CX_PAD_RANGE_DEFAULT;
 }
@@ -294,7 +295,7 @@ int cx_wiimap_is_default(const CxPadMap *m, int sideways)
     cx_wiimap_default(&d, sideways);
     for (i = 0; i < CX_WII_SLOTS; i++)
         if (m->src[i] != d.src[i]) return 0;
-    return m->stick == d.stick && m->cstick == d.cstick;
+    return m->stick == d.stick && m->cstick == d.cstick && m->invert == d.invert && m->ptrAbs == d.ptrAbs && m->tilt == d.tilt;
 }
 
 static u8 wii_axis(int v, int dead)
@@ -304,6 +305,15 @@ static u8 wii_axis(int v, int dead)
     r = (a - dead) * 127 / (32767 - dead);
     if (r > 127) r = 127;
     return (u8)(v < 0 ? 128 - r : 128 + r);
+}
+
+static s16 tilt_axis(int v, int dead)
+{
+    int a = v < 0 ? -v : v, r;
+    if (a <= dead) return 0;
+    r = (a - dead) * 32767 / (32767 - dead);
+    if (r > 32767) r = 32767;
+    return (s16)(v < 0 ? -r : r);
 }
 
 static void wii_stick(const CxPadInput *in, int which, int dead, u8 *x, u8 *y)
@@ -321,6 +331,10 @@ void cx_wiimap_apply(const CxPadMap *m, const CxPadInput *in, int ext, CxWiiInpu
         active &= ~(BIT(CX_SRC_LUP) | BIT(CX_SRC_LDOWN) | BIT(CX_SRC_LLEFT) | BIT(CX_SRC_LRIGHT));
     if (m->stick == CX_STICK_RIGHT || (ext == CX_WII_EXT_NUNCHUK && m->cstick == CX_STICK_RIGHT))
         active &= ~(BIT(CX_SRC_RUP) | BIT(CX_SRC_RDOWN) | BIT(CX_SRC_RLEFT) | BIT(CX_SRC_RRIGHT));
+    if (ext != CX_WII_EXT_CLASSIC && m->tilt == CX_STICK_LEFT)
+        active &= ~(BIT(CX_SRC_LUP) | BIT(CX_SRC_LDOWN) | BIT(CX_SRC_LLEFT) | BIT(CX_SRC_LRIGHT));
+    if (ext != CX_WII_EXT_CLASSIC && m->tilt == CX_STICK_RIGHT)
+        active &= ~(BIT(CX_SRC_RUP) | BIT(CX_SRC_RDOWN) | BIT(CX_SRC_RLEFT) | BIT(CX_SRC_RRIGHT));
     for (i = 0; i < CX_WII_SLOTS; i++)
         if (m->src[i] & active) r |= BIT(i);
     if (ext == CX_WII_EXT_CLASSIC) r &= ~(BIT(CX_WII_COUNT) - 1);
@@ -331,11 +345,19 @@ void cx_wiimap_apply(const CxPadMap *m, const CxPadInput *in, int ext, CxWiiInpu
     if (m->stick == CX_STICK_LEFT) out->px = in->lx, out->py = in->ly;
     else if (m->stick == CX_STICK_RIGHT) out->px = in->rx, out->py = in->ry;
     if ((out->px < 0 ? -out->px : out->px) < dead && (out->py < 0 ? -out->py : out->py) < dead) out->px = out->py = 0;
+    if (m->invert & CX_INVERT_X) out->px = (s16)(out->px == -32768 ? 32767 : -out->px);
+    if (m->invert & CX_INVERT_Y) out->py = (s16)(out->py == -32768 ? 32767 : -out->py);
     wii_stick(in, m->cstick, dead, &out->nx, &out->ny);
     wii_stick(in, CX_STICK_LEFT, dead, &out->lx, &out->ly);
     wii_stick(in, CX_STICK_RIGHT, dead, &out->rx, &out->ry);
     out->lt = in->lt;
     out->rt = in->rt;
+    out->ptrAbs = (u8)(m->ptrAbs != 0);
+    if (ext != CX_WII_EXT_CLASSIC && (m->tilt == CX_STICK_LEFT || m->tilt == CX_STICK_RIGHT))
+    {
+        out->tx = tilt_axis(m->tilt == CX_STICK_LEFT ? in->lx : in->rx, dead);
+        out->ty = tilt_axis(m->tilt == CX_STICK_LEFT ? in->ly : in->ry, dead);
+    }
 }
 
 const char *cx_wiimap_name(int b) { return b >= 0 && b < CX_WII_SLOTS ? s_wii[b].name : ""; }
@@ -369,6 +391,25 @@ int cx_wiimap_parse_key(CxPadMap *m, const char *key, const char *value, int sid
     if (!strcmp(key, "nstick"))
     {
         if (parse_stick(value, &v) && v != CX_STICK_DPAD) m->cstick = v;
+        return 1;
+    }
+    if (!strcmp(key, "tilt"))
+    {
+        if (parse_stick(value, &v) && v != CX_STICK_DPAD) m->tilt = v;
+        return 1;
+    }
+    if (!strcmp(key, "pointer_mode"))
+    {
+        if (!strcmp(value, "absolute")) m->ptrAbs = 1;
+        else if (!strcmp(value, "relative")) m->ptrAbs = 0;
+        return 1;
+    }
+    if (!strcmp(key, "invert"))
+    {
+        if (!strcmp(value, "none")) m->invert = 0;
+        else if (!strcmp(value, "x")) m->invert = CX_INVERT_X;
+        else if (!strcmp(value, "y")) m->invert = CX_INVERT_Y;
+        else if (!strcmp(value, "xy")) m->invert = CX_INVERT_X | CX_INVERT_Y;
         return 1;
     }
     for (i = 0; i < CX_WII_SLOTS; i++)
