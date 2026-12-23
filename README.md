@@ -171,17 +171,6 @@ HarissaCube is free and always will be. It is built in my spare time: every game
 
 Any amount helps, and thank you.
 
-### Donate in cryptocurrency
-
-| Currency | Network | Address |
-|---|---|---|
-| Tether (USDT) | TRON (TRC20) | `TMWW2XeV9kY1U9Cv4AeW9Z6oXnuxXyBut8` |
-| Bitcoin (BTC) | Bitcoin | `16GjM9aBDiTEkMyzcMq4sMWpdacc4zWkty` |
-| Ether (ETH) | Ethereum | `0xcb9b2f3563249c9508eae26af396f21926ec928c` |
-| Solana (SOL) | Solana | `mFxWKAEYnV5oKwYwtzmGCNfvWLNyqfL2FBWH3qSLSHU` |
-
-Send each currency only on the network shown on its line: coins sent on another network are lost. Check the address before you send: a transfer can't be cancelled.
-
 ### Other ways to help
 
 - Star the repository on GitHub: it helps other players find it.
