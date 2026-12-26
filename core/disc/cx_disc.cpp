@@ -221,6 +221,15 @@ CxDisc *cx_disc_open(const char *path, char *err, size_t errSize)
         u8 magic[4];
         if (d->size >= 0x50000 && !d->Read(0x18, magic, 4) && cx_load_be32(magic) == 0x5D1C9EA3u) d->wii = 1;
     }
+    if (d->wii)
+    {
+        u8 flags[2];
+        if (!d->Read(0x60, flags, 2))
+        {
+            d->noHashes = flags[0] != 0;
+            d->noCrypt = flags[1] != 0;
+        }
+    }
     return d;
 }
 
@@ -287,14 +296,31 @@ int cx_disc_is_wii(const CxDisc *d)
     return d->wii;
 }
 
+static int read_wii(CxDisc *d, u64 partDataOffset, u64 offset, u8 *out, u32 len)
+{
+    if (d->noHashes)
+    {
+        u64 at = partDataOffset + offset;
+        if (at < offset || at > d->size || len > d->size - at) return -1;
+        return d->Read(at, out, len);
+    }
+    if (d->noCrypt) return cx_wii_crypt_read(d, partDataOffset, offset, out, len);
+    return d->ReadWii(partDataOffset, offset, out, len);
+}
+
+int cx_disc_wii_no_hashes(const CxDisc *d)
+{
+    return d->noHashes;
+}
+
 int cx_disc_read_wii(CxDisc *d, u64 partDataOffset, u64 offset, void *out, u32 len)
 {
     u64 t0;
     int r;
     if (!d->wii || offset + len < offset) return -1;
-    if (s_discDepth++) { r = d->ReadWii(partDataOffset, offset, (u8 *)out, len); s_discDepth--; return r; }
+    if (s_discDepth++) { r = read_wii(d, partDataOffset, offset, (u8 *)out, len); s_discDepth--; return r; }
     t0 = host_ticks();
-    r = d->ReadWii(partDataOffset, offset, (u8 *)out, len);
+    r = read_wii(d, partDataOffset, offset, (u8 *)out, len);
     g_cxDiscHostTicks += host_ticks() - t0;
     g_cxDiscHostBytes += len;
     g_cxDiscHostCalls++;

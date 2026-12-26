@@ -11,6 +11,7 @@
 
 #include "../common/cx_fenv.h"
 #include "../cpu/cx_fpu.h"
+#include "../cpu/cx_axfx.h"
 #include "../cpu/cx_div64.h"
 #include "../system/cx_hle_thp.h"
 #include "../system/cx_core2.h"
@@ -23,6 +24,7 @@
 
 enum { FAST_PAGES = 1u << 15 };
 static u32 s_pages = CX_RAM_ALLOC >> 12, s_lines = CX_RAM_ALLOC >> 5;
+int g_cxJitMem2 = 1;
 
 static u32 hash_of(u32 pc) { return ((pc >> 2) ^ (pc >> 18)) & (CX_JIT_HASH_SIZE - 1); }
 
@@ -38,6 +40,10 @@ void cx_jit_reset(CxJit *j)
                 (j->coldUsed - j->coldBase) >> 10);
     }
     s_flushWhy = NULL;
+    cx_jit_names_forget();
+    j->prepNext = 0;
+    j->drawAsk = 0;
+    j->drawHold = g_cxDrawFill != NULL;
     memset(j->hash, 0, sizeof(j->hash));
     memset(j->pageHead, 0, s_pages * sizeof(CxJitBlock *));
     memset(j->codeMap, 0, s_lines * sizeof(u16));
@@ -150,6 +156,7 @@ void cx_jit_copy_config(CxJit *dst, const CxJit *src)
     dst->fifoKeep = src->fifoKeep;
     dst->strNative = src->strNative;
     dst->brxNative = src->brxNative;
+    dst->resvNative = src->resvNative;
     dst->dmalNative = src->dmalNative;
     dst->qScale = src->qScale;
     dst->hleRet = src->hleRet;
@@ -485,8 +492,9 @@ static int jit_init(CxSystem *sys, void *execMem, u32 size, void (*flushIcache)(
     j->qScale = 1;
     j->strNative = 1;
     j->brxNative = 1;
+    j->resvNative = 1;
     j->dmalNative = 1;
-    j->hleMask = 0x7FF6FFu;
+    j->hleMask = 0xFFFF6FFu;
     if (!secondary)
     {
         g_cxVmOwner = &sys->cpu;
@@ -1192,7 +1200,7 @@ static CxJitBlock *block_revive(CxJit *j, CxGekko *c, u32 pc, u32 phys, u32 fpVa
         for (k = 0; k < b->nSeg; k++)
         {
             u32 ph;
-            if (cx_gekko_translate(c, b->segPc[k], 0, 0, &ph) || !cx_bus_is_ram(ph) || (ph & CX_RAM_MASK) != ph) break;
+            if (cx_gekko_translate(c, b->segPc[k], 0, 0, &ph) || !cx_jit_code_ram(ph)) break;
             if (memcmp(ram + ph, j->srcWords + 4 * (size_t)at, 4 * b->segInsns[k])) break;
             if (ph != b->segPhys[k]) moved = 1;
             segPhys[k] = ph;
@@ -1647,6 +1655,19 @@ int cx_jit_hle_div2i(CxJit *j, u32 pc, u32 index) { (void)pc; return hle_div64(j
 int cx_jit_hle_mod2u(CxJit *j, u32 pc, u32 index) { (void)pc; return hle_div64(j, index, 3); }
 int cx_jit_hle_mod2i(CxJit *j, u32 pc, u32 index) { (void)pc; return hle_div64(j, index, 4); }
 
+int cx_jit_hle_axfx(CxJit *j, u32 pc, u32 index)
+{
+    j->curIndex = index;
+    if (pc - 0x80000000u > (u32)CX_RAM_SIZE - 4 * 329 || !cx_axfx_reverb_run(&j->sys->cpu, j->sys->bus.ram + (pc - 0x80000000u)))
+    {
+        j->stats.nativeLoopRefused++;
+        return 0;
+    }
+    j->stats.nativeLoops++;
+    j->stats.nativeLoopIters += 96;
+    return 1;
+}
+
 static const u32 s_tgJudgeFilter[13] = {
     0x9421FFF0u, 0x7C0802A6u, 0x90010014u, 0x7C852378u, 0x8063000Cu, 0x80840004u, 0x81850000u, 0x7D8903A6u,
     0x4E800421u, 0x80010014u, 0x7C0803A6u, 0x38210010u, 0x4E800020u,
@@ -1773,19 +1794,210 @@ int cx_jit_hle_phasemark(CxJit *j, u32 pc, u32 index)
     return 0;
 }
 
+static void draw_filled(CxJit *j, u32 pc)
+{
+    u32 i, at, a = j->sys->cpu.gpr[3] - 0x80000000u;
+    for (i = 0; i < 4 && g_cxDrawFill[i]; i++)
+        if (pc == g_cxDrawFillPc[i])
+        {
+            at = g_cxDrawFill[i][0] >> 16;
+            if (!at) j->drawHold = 1;
+            else if (a < CX_RAM_SIZE - 0x10000) j->drawAsk = a + at;
+        }
+}
+
+static void draw_asked(CxJit *j)
+{
+    if (j->drawAsk && j->sys->bus.ram[j->drawAsk]) j->drawHold = 1;
+    j->drawAsk = 0;
+}
+
+static int draw_left_out(CxJit *j)
+{
+    if (g_cxFrameSkip <= 0 && g_cxSkipMax > 0)
+    {
+        j->stats.drawSteps++;
+        if (!g_cxSkipLate || j->drawSkipCount >= (u32)g_cxSkipMax || j->drawnRow < (u32)g_cxSkipGap)
+        {
+            j->drawSkipCount = 0;
+            j->drawnRow++;
+            return 0;
+        }
+        j->drawSkipCount++;
+        j->drawnRow = 0;
+        return 1;
+    }
+    return g_cxFrameSkip > 0 && ++j->drawSkipCount % (u32)(g_cxFrameSkip + 1) != 0;
+}
+
 int cx_jit_hle_drawskip(CxJit *j, u32 pc, u32 index)
 {
     CxGekko *c = &j->sys->cpu;
-    (void)pc;
+    u32 said;
     j->curIndex = index;
-    if (g_cxFrameSkip <= 0 || ++j->drawSkipCount % (u32)(g_cxFrameSkip + 1) == 0) return 0;
-    if (j->sys->gpu.ring) cx_gpu_ring_special(j->sys, CX_RING_DROPXFB, 0);
-    else g_cxGxDropXfb = 1;
-    c->gpr[3] = 1;
-    c->pc = c->npc = c->lr;
+    if (g_cxDrawSpan[3] && pc == g_cxDrawSpan[3])
+    {
+        if (!j->spanNext) return 0;
+        j->spanNext = 0;
+        if (g_cxDrawSpan[2])
+        {
+            c->pc = c->npc = g_cxDrawSpan[4];
+            c->cycles += 20;
+            return 1;
+        }
+        if (j->sys->gpu.ring) cx_gpu_ring_special(j->sys, CX_RING_DROPXFB, 1u << g_cxDrawSpan[2]);
+        else g_cxGxDropXfb |= (int)(1u << g_cxDrawSpan[2]);
+        c->pc = c->npc = g_cxDrawSpan[4];
+        c->cycles += 20;
+        return 1;
+    }
+    said = j->prepNext;
+    j->prepNext = 0;
+    draw_asked(j);
+    if (j->drawHold)
+    {
+        j->drawHold = 0;
+        j->drawSkipCount = 0;
+        return 0;
+    }
+    j->spanNext = 0;
+    if (g_cxDrawSpan[2] && g_cxDrawSpan[3])
+    {
+        u32 w = g_cxDrawSpan[4] + 4 - 0x80000000u, a;
+        if (w < CX_RAM_SIZE - 4 && (cx_load_be32(j->sys->bus.ram + w) >> 16) == 0xA80Du)
+        {
+            a = c->gpr[13] + (u32)(s32)(s16)cx_load_be32(j->sys->bus.ram + w) - 0x80000000u;
+            if (a < CX_RAM_SIZE - 2 && j->sys->bus.ram[a] == 0 && j->sys->bus.ram[a + 1] == 1) return 0;
+        }
+    }
+    if (said ? said == 1 : !draw_left_out(j)) return 0;
+    if (g_cxDrawSpan[3]) j->spanNext = 1;
+    if (!g_cxDrawSpan[3] || g_cxDrawSpan[2])
+    {
+        u32 which = g_cxDrawSpan[0] && pc == g_cxDrawSpan[0] ? 1u << g_cxDrawSpan[2] : 1;
+        if (j->sys->gpu.ring) cx_gpu_ring_special(j->sys, CX_RING_DROPXFB, which);
+        else g_cxGxDropXfb |= (int)which;
+    }
+    if (g_cxDrawSpan[0] && pc == g_cxDrawSpan[0]) c->pc = c->npc = g_cxDrawSpan[1];
+    else
+    {
+        c->gpr[3] = 1;
+        c->pc = c->npc = c->lr;
+    }
     c->cycles += 20;
     j->stats.drawSkips++;
     return 1;
+}
+
+int cx_jit_hle_drawhold(CxJit *j, u32 pc, u32 index)
+{
+    u32 a = j->sys->cpu.gpr[3] - 0x80000000u;
+    const u8 *o = j->sys->bus.ram + a;
+    (void)pc;
+    j->curIndex = index;
+    if (a < CX_RAM_SIZE - 0x40 && cx_load_be32(o + 0x30) && cx_load_be32(o + 0x20) < cx_load_be32(o + 0x2C)) j->drawHold = 1;
+    return 0;
+}
+
+int cx_jit_hle_drawprep(CxJit *j, u32 pc, u32 index)
+{
+    CxGekko *c = &j->sys->cpu;
+    u8 *ram = j->sys->bus.ram;
+    const u32 *at = g_cxDrawPrep[5];
+    u32 k, n, m, a, x;
+    j->curIndex = index;
+    if (pc == j->prepAt[0])
+    {
+        draw_asked(j);
+        if (j->drawHold || (g_cxFrameSkip <= 0 && g_cxSkipMax <= 0)) j->prepNext = 0;
+        else j->prepNext = draw_left_out(j) ? 2 : 1;
+        return 0;
+    }
+    if (j->prepNext != 2 || j->drawHold) return 0;
+    if (pc == j->prepAt[2])
+    {
+        m = c->gpr[3] - 0x80000000u;
+        a = c->gpr[31] - 0x80000000u;
+        if (m >= CX_RAM_SIZE - 0x40 || a >= CX_RAM_SIZE - 0x100 || ((m | a) & 3)) return 0;
+        if (cx_load_be32(ram + a + at[0]) != c->gpr[3] || cx_load_be32(ram + a + at[1])) return 0;
+        x = cx_load_be32(ram + a + at[2]);
+        if (x)
+        {
+            x -= 0x80000000u;
+            if (x >= CX_RAM_SIZE - 0x10) return 0;
+            n = cx_load_be32(ram + x);
+            x = cx_load_be32(ram + x + 8) - 0x80000000u;
+            if (n > 64 || (n && x >= CX_RAM_SIZE - 64 * 4)) return 0;
+            for (k = 0; k < n; k++)
+            {
+                u32 s = cx_load_be32(ram + x + 4 * k) - 0x80000000u;
+                if (s >= CX_RAM_SIZE - 0x24 || cx_load_be32(ram + s + at[3]) || cx_load_be32(ram + s + 0x1C) || ram[s + 0x20]) return 0;
+            }
+        }
+        x = at[4] ? cx_load_be32(ram + m + 0x18) - 0x80000000u : CX_RAM_SIZE;
+        if (x < CX_RAM_SIZE - 0x90) ram[x + 0x88] = ram[x + 0x89] = 0;
+        for (k = 0; at[4] && k <= 0x10; k += 4)
+        {
+            x = cx_load_be32(ram + m + k) - 0x80000000u;
+            if (x < CX_RAM_SIZE - 0x24) ram[x + 0x20] = 0;
+        }
+    }
+    c->pc = c->npc = c->lr;
+    c->cycles += 20;
+    j->stats.drawPreps++;
+    return 1;
+}
+
+int cx_jit_hle_drawfill(CxJit *j, u32 pc, u32 index)
+{
+    j->curIndex = index;
+    draw_filled(j, pc);
+    j->stats.drawFills++;
+    return 0;
+}
+
+static u8 *step_state(CxJit *j, u32 fn)
+{
+    const u8 *w = j->sys->bus.ram + (fn - 0x80000000u);
+    u32 a = (cx_load_be32(w + 28) << 16) + (u32)(s32)(s16)cx_load_be32(w + 32);
+    return a >= 0x80003000u && a < 0x80000000u + CX_RAM_SIZE - 0x100 ? j->sys->bus.ram + (a - 0x80000000u) : NULL;
+}
+
+int cx_jit_hle_stepskip(CxJit *j, u32 pc, u32 index)
+{
+    u8 *st = step_state(j, pc - g_cxDrawStep);
+    int skip = 0;
+    j->curIndex = index;
+    j->stepSkipped = 0;
+    if (st && !st[0x58])
+    {
+        if (g_cxFrameSkip > 0) skip = ++j->drawSkipCount % (u32)(g_cxFrameSkip + 1) != 0;
+        else if (g_cxStepSkip > 0)
+        {
+            j->drawSkipCount = (j->drawSkipCount & 7) + (u32)g_cxStepSkip;
+            skip = j->drawSkipCount >= 8;
+        }
+    }
+    if (skip)
+    {
+        st[0x58] = 1;
+        j->stepSkipped = 1;
+        j->stats.drawSkips++;
+    }
+    return 0;
+}
+
+int cx_jit_hle_stepwait(CxJit *j, u32 pc, u32 index)
+{
+    u8 *st = step_state(j, pc);
+    j->curIndex = index;
+    if (j->stepSkipped && st && st[0x58] == 1)
+    {
+        st[0x58] = 0;
+        cx_store_be32(st + 0x40, cx_load_be32(st + 0x40) ^ 1);
+    }
+    j->stepSkipped = 0;
+    return 0;
 }
 
 int cx_jit_hle_ndjudge(CxJit *j, u32 pc, u32 index)
@@ -2022,13 +2234,14 @@ int cx_jit_syscall_hle_ok(CxJit *j)
     return 1;
 }
 
+int g_cxScDrain = 1;
 int cx_jit_syscall(CxJit *j, u32 pc, u32 index)
 {
     CxGekko *c = &j->sys->cpu;
     const u32 m = 0x87C0FFFFu;
     u32 msr0 = c->msr, msr1, hid0 = c->spr[CX_SPR_HID0];
     if ((msr0 & CX_MSR_IP) || c->sched.next < c->cycles + 8 || !cx_jit_syscall_hle_ok(j)) return cx_jit_helper(j, pc, index);
-    cx_jit_gather_drain(j);
+    if (g_cxScDrain) cx_jit_gather_drain(j);
     j->stats.helperCalls++;
     j->helperUsed = 1;
     c->spr[CX_SPR_SRR0] = pc + 4;
@@ -2298,7 +2511,7 @@ int cx_jit_load_io(CxJit *j, u32 pc, u32 ea, u32 kind, u32 rd)
     else
     {
         if (!(phys >= 0x0C006000u && phys < 0x0C006040u)) j->pollPc = 0;
-        if (j->pollCharge && ((phys & 0xFFFF0000u) == 0x0C000000u || (g_cxWii && (phys & 0xFF7F0000u) == 0x0D000000u)))
+        if (j->pollCharge && phys != 0x0C006C08u && ((phys & 0xFFFF0000u) == 0x0C000000u || (g_cxWii && (phys & 0xFF7F0000u) == 0x0D000000u && phys != 0x0D006C08u && phys != 0x0D806C08u)))
         {
             u32 k = ((pc >> 2) ^ (pc >> 7)) & 15, k2 = (k + 5) & 15;
             u32 sig = (u32)j->sys->gpu.fifoBytes + j->sys->gpu.gatherCount + j->gatherLen;
@@ -2380,6 +2593,8 @@ static void interp_step(CxJit *j, CxGekko *c)
     u64 t0 = now(j);
     cx_jit_gather_drain(j);
     if (g_cxSplitOn && cx_split_hook_kind(j, c->pc) && cx_split_hook(c, c->pc)) return;
+    if (j->prepNext == 2 && c->pc == j->drawFnAt && cx_jit_hle_drawskip(j, c->pc, j->curIndex)) return;
+    if (g_cxDrawFill && c->pc) draw_filled(j, c->pc);
     cx_gekko_step(c);
     j->stats.interpSteps++;
     if (j->clock) j->stats.ticksInterp += j->clock() - t0;
@@ -2619,8 +2834,7 @@ void cx_jit_run_one(CxSystem *sys)
         j->fastPage = j->fastReal;
     full = cx_jit_ctx(j, c);
     j->fullGen = j->noChain || j->replay ? 0xFFFFFFFFu : full;
-    if ((c->pc & 3) || cx_gekko_translate(c, c->pc, 0, 0, &phys) || !cx_bus_is_ram(phys) ||
-        (phys & CX_RAM_MASK) != phys)
+    if ((c->pc & 3) || cx_gekko_translate(c, c->pc, 0, 0, &phys) || !cx_jit_code_ram(phys))
     {
         interp_step(j, c);
         return;

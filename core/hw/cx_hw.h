@@ -268,6 +268,8 @@ struct CxGpuRing
     struct CxGpuParser *parser;
     int convert;
     u32 cvMatA, cvMatB;
+    u8 *cvLast;
+    u32 cvEnd;
     int cvDecSent;
     volatile int cvBbox;
     float cvDec[14 * 2 * 4];
@@ -304,6 +306,8 @@ int cx_gpu_parser_begin(struct CxSystem *s, CxGpuParser *p, u32 size, u32 latenc
 void cx_gpu_parser_end(struct CxSystem *s);
 u32 cx_gpu_parser_run(CxGpuParser *p);
 u64 cx_gpu_xfb_copies(struct CxSystem *s);
+u64 cx_gpu_primitives(struct CxSystem *s);
+u32 cx_gpu_copy_dest(struct CxSystem *s);
 
 struct CxSystem
 {

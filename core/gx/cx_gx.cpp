@@ -397,8 +397,8 @@ static void hw_copy(CxSystem *s, const u32 *bp)
     c.drop = 0;
     if (c.toXfb)
     {
-        c.drop = g_cxGxDropXfb || g_cxRtSkipNow;
-        g_cxGxDropXfb = 0;
+        c.drop = (g_cxGxDropXfb & 1) || g_cxRtSkipNow;
+        g_cxGxDropXfb >>= 1;
         if (c.drop) g_cxXfbDropped++;
         if (g_cxRtSkipNow) g_cxRtSkipped++;
     }
@@ -410,6 +410,22 @@ static void hw_copy(CxSystem *s, const u32 *bp)
         rt_skip_next(&c);
     }
     else s->gx->textureCopies++;
+}
+
+int cx_gx_tmem_put(CxSystem *s, u32 dst, const u8 *src, u32 n)
+{
+    static u32 s_loads;
+    CxGxBackend *be = s->softGpu ? NULL : s->gxBackend;
+    u32 h, i;
+    if (dst >= CX_TMEM_SIZE) return 0;
+    if (n > CX_TMEM_SIZE - dst) n = CX_TMEM_SIZE - dst;
+    if (!memcmp(s->gx->tmem + dst, src, n)) return 0;
+    if (be && be->tmemWrite) be->tmemWrite(be->user);
+    memcpy(s->gx->tmem + dst, src, n);
+    h = ++s_loads * 2654435761u;
+    for (i = dst >> 9; i < (dst + n + 511) >> 9; i++) s_tlutHash[i] = h;
+    if (be && be->tmemLoaded) be->tmemLoaded(be->user, dst, n, s->gx->tmem + dst, h);
+    return 1;
 }
 
 static CX_NOINLINE void bp_work(CxSystem *s, u32 reg)

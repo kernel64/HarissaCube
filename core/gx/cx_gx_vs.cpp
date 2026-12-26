@@ -163,6 +163,7 @@ void cx_gx_vs_matidx(CxSystem *s)
     CxGx *gx = s->gx;
     u32 matA = gx->xf[XF_MATIDX_A], matB = gx->xf[XF_MATIDX_B], i;
     float m[3][4];
+    memset(m, 0, sizeof(m));
     m[0][0] = (float)(matA & 63);
     for (i = 0; i < 8; i++)
     {

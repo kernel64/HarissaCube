@@ -109,7 +109,7 @@ From the game list (Y) and from the in-game menu:
 - **Controls**: see above.
 - **CPU** (recompiler or interpreter, at the next start), **CPU clock** (Auto, or 100% down to
   30%: a lower clock can make a slow game keep its pace), **Render frame skip** (Off, Auto or 1/2:
-  for games whose graphics are the slow part), **Disc speed** (Fast, or Accurate: loading times as
+  some pictures are left out when the console falls behind; a few games start on Auto), **Disc speed** (Fast, or Accurate: loading times as
   on a real console), **audio margin**, **Show FPS** (off, FPS, or a panel with speed, CPU, RAM and
   resolution), **Log** (Full, Errors only or Off), **language**, **box art downloads**.
 - Settings are kept with **Save for all games** (or **Save for this game only** from the in-game

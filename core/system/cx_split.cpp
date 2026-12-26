@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mohamed Aymen
 // SPDX-License-Identifier: GPL-2.0-only
 #include "cx_split.h"
+#include "cx_region.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -2072,7 +2073,7 @@ void cx_split_log(void)
 int cx_split_config_for(const char *gameId, CxSplitConfig *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
-    if (!gameId || strncmp(gameId, "GMSE01", 6)) return 0;
+    if (!gameId || strncmp(gameId, "GMS", 3)) return 0;
     cfg->forkPc = 0x80299C28u;
     cfg->endPc = 0x80299D08u;
     cfg->joinPc = 0x802A62E0u;
@@ -2100,21 +2101,30 @@ int cx_split_config_for(const char *gameId, CxSplitConfig *cfg)
     cfg->memCount = 9;
     cfg->trampPc = 0x80001810u;
     cfg->threadPtr = 0x800000E4u;
-    return 1;
+    {
+        u32 *a[] = { &cfg->forkPc, &cfg->endPc, &cfg->joinPc, &cfg->sendMsgPc, &cfg->wakePc, &cfg->stepPtr }, k, ok = 1;
+        for (k = 0; k < sizeof(a) / sizeof(a[0]); k++) ok &= (*a[k] = cx_region_addr(*a[k])) != 0;
+        for (k = 0; k < cfg->abortCount; k++) ok &= (cfg->abortPc[k] = cx_region_addr(cfg->abortPc[k])) != 0;
+        for (k = 0; k < cfg->syncCount; k++) ok &= (cfg->syncPc[k] = cx_region_addr(cfg->syncPc[k])) != 0;
+        for (k = 0; k < cfg->memCount; k++) ok &= (cfg->memPc[k] = cx_region_addr(cfg->memPc[k])) != 0;
+        return (int)ok;
+    }
 }
 
 int cx_split_code_ok(CxSystem *s)
 {
     const u8 *ram = s->bus.ram;
-    return cx_load_be32(ram + 0x00299838) == 0x7C0802A6u && cx_load_be32(ram + 0x00299C28) == 0x3B000000u &&
-           cx_load_be32(ram + 0x00299C2C) == 0xB3010058u && cx_load_be32(ram + 0x00346190) == 0x7C0802A6u &&
-           cx_load_be32(ram + 0x003493CC) == 0x7C0802A6u && cx_load_be32(ram + 0x003493E0) == 0x7C7E1B78u &&
-           cx_load_be32(ram + 0x0035DAE8) == 0x7C0802A6u && cx_load_be32(ram + 0x0035DA04) == 0x7C0802A6u &&
-           cx_load_be32(ram + 0x0035DCCC) == 0x546013BAu && cx_load_be32(ram + 0x0035DCF0) == 0x546013BAu &&
-           cx_load_be32(ram + 0x002C138C) == 0x7C0802A6u && cx_load_be32(ram + 0x002C1B14) == 0x7C0802A6u &&
-           cx_load_be32(ram + 0x002C1B88) == 0x7C0802A6u && cx_load_be32(ram + 0x002C1C94) == 0x7C0802A6u &&
-           cx_load_be32(ram + 0x002C4814) == 0x7C0802A6u && cx_load_be32(ram + 0x002C4AA8) == 0x7C0802A6u &&
-           cx_load_be32(ram + 0x002C4FCC) == 0x7C0802A6u && cx_load_be32(ram + 0x002C507C) == 0x7C0802A6u &&
-           cx_load_be32(ram + 0x002C50C4) == 0x7C0802A6u &&
-           (cx_load_be32(ram + 0x00001810) == 0 || cx_load_be32(ram + 0x00001810) == 0x48000000u);
+    CxSplitConfig c;
+    u32 k;
+    if (!cx_split_config_for(s->gameId, &c)) return 0;
+#define AT(a) cx_load_be32(ram + ((a) & 0x01FFFFFFu))
+    if (AT(c.forkPc - 0x3F0) != 0x7C0802A6u || AT(c.forkPc) != 0x3B000000u || AT(c.forkPc + 4) != 0xB3010058u ||
+        AT(c.sendMsgPc) != 0x7C0802A6u || AT(c.wakePc) != 0x7C0802A6u || AT(c.wakePc + 0x14) != 0x7C7E1B78u)
+        return 0;
+    for (k = 0; k < c.syncCount; k++)
+        if (AT(c.syncPc[k]) != (k < 2 ? 0x7C0802A6u : 0x546013BAu)) return 0;
+    for (k = 0; k < c.memCount; k++)
+        if (AT(c.memPc[k]) != 0x7C0802A6u) return 0;
+    return AT(c.trampPc) == 0 || AT(c.trampPc) == 0x48000000u;
+#undef AT
 }

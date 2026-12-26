@@ -452,6 +452,7 @@ static int xf_reg_loaded(u32 i)
 
 static void write_memory(CxSystem *s, const CxDffUpdate *u)
 {
+    if (s->gpu.ring) cx_gpu_ring_sync(s);
     u32 a = u->addr & g_cxRamMask, n = u->size;
     if (a >= g_cxRamAlloc) return;
     if (a + n > g_cxRamAlloc) n = g_cxRamAlloc - a;

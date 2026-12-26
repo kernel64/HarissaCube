@@ -31,7 +31,7 @@ static const struct
 } s_keys[] = {
     { "LEFT", 0x0001 }, { "RIGHT", 0x0002 }, { "DOWN", 0x0004 }, { "UP", 0x0008 }, { "Z", 0x0010 },
     { "R", 0x0020 }, { "L", 0x0040 }, { "A", 0x0100 }, { "B", 0x0200 }, { "X", 0x0400 }, { "Y", 0x0800 },
-    { "START", 0x1000 },
+    { "START", 0x1000 }, { "HOME", 0x8000 },
 };
 
 static int parse_keys(CxPadEvent *e, const char *k, size_t len, char *err, u32 errSize)

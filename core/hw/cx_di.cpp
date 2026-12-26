@@ -32,6 +32,8 @@ static void update_interrupts(CxSystem *s)
 }
 
 CxDiscStat g_cxDiscStat;
+int g_cxDiSmallReads = 1;
+static u64 s_readEnd;
 static int s_readInFlight;
 
 void cx_di_reset(CxSystem *s)
@@ -39,6 +41,7 @@ void cx_di_reset(CxSystem *s)
     CxDI *d = &s->di;
     memset(d, 0, sizeof(*d));
     s_readInFlight = 0;
+    s_readEnd = 0;
     memset(&g_cxDiscStat, 0, sizeof(g_cxDiscStat));
     g_cxDiscHostTicks = g_cxDiscHostBytes = g_cxDiscHostCalls = 0;
     d->cvr = 0;
@@ -263,7 +266,12 @@ static void execute(CxSystem *s)
         }
         d->reads++;
         if (g_cxDiscSpeed) delay = cx_dvd_model_read(s->cpu.cycles, cx_hz(), off, len, 0, 0);
-        else delay = 600 * US + (u64)len * cx_hz() / (3 * 1024 * 1024);
+        else
+        {
+            u32 rate = g_cxDiSmallReads && len <= 8192 && off == s_readEnd ? 32 : 3;
+            delay = 600 * US + (u64)len * cx_hz() / (rate * 1024 * 1024);
+        }
+        s_readEnd = off + len;
         if (!s_readInFlight)
         {
             s_readInFlight = 1;

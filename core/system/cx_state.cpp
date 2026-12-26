@@ -272,6 +272,7 @@ int cx_state_load(CxSystem *s, const char *path)
         s->gx->color = color;
         s->gx->depth = depth;
         s->gx->tmem = tmem;
+        cx_gx_preload_reset();
         s->gx->xfRegGen += 0x10000;
         s->gx->vsDirtyMtx = ~0ull;
         s->gx->vsDirtyNrm = ~0u;

@@ -335,7 +335,7 @@ static int decode_bytes(const u8 *p, const u8 *end, u8 *outY, u8 *outU, u8 *outV
 {
     u16 q[4][64];
     Huff dc[2], ac[2];
-    u32 haveQ = 0, haveH = 0, w = 0, h = 0, ncomp = 0, k, i;
+    u32 haveQ = 0, haveH = 0, w = 0, h = 0, ncomp = 0, k, i, restart = 0, untilRestart;
     struct { u32 id, hs, vs, tq, td, ta; } comp[3];
     Bits b;
     const u8 *bp;
@@ -402,7 +402,8 @@ static int decode_bytes(const u8 *p, const u8 *end, u8 *outY, u8 *outU, u8 *outV
         }
         else if (m == 0xDD)
         {
-            if (len >= 2 && (seg[0] | seg[1])) return -1;
+            if (len < 2) return -1;
+            restart = ((u32)seg[0] << 8) | seg[1];
         }
         else if (m == 0xDA)
         {
@@ -437,8 +438,17 @@ static int decode_bytes(const u8 *p, const u8 *end, u8 *outY, u8 *outU, u8 *outV
     (void)b;
     mw = w / 16;
     mh = h / 16;
+    untilRestart = restart;
     for (my = 0; my < mh; my++)
         for (mx = 0; mx < mw; mx++)
+        {
+            if (restart && !untilRestart--)
+            {
+                acc <<= nb & 7;
+                nb &= ~7;
+                pred[0] = pred[1] = pred[2] = 0;
+                untilRestart = restart - 1;
+            }
             for (i = 0; i < 6; i++)
             {
                 u32 ci = i < 4 ? 0 : i - 3, t, bits;
@@ -500,6 +510,7 @@ static int decode_bytes(const u8 *p, const u8 *end, u8 *outY, u8 *outU, u8 *outV
                     memset(dB, f, 32);
                 }
             }
+        }
 #undef THP_FILL
 #undef THP_HUFF
 #undef THP_GET

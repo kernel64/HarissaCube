@@ -60,6 +60,16 @@ static int s_haveTail;
 static float s_tempo = 1.0f;
 static s16 s_out[(STR_HS + 16) * 2 * 8];
 
+#define FILL_LOW_MS 30
+#define FILL_MAX 14
+#define FILL_GAIN 0.84f
+#define STR_HIST 2048
+int s_audioFill = 1;
+static u32 s_fills;
+static float s_fillGain;
+static u32 s_fillFrames;
+static volatile u32 s_stallMs;
+
 void xb_audio_set_stretch(int on) { s_stretch = on; }
 
 static u32 stretch_seek(u32 pos)
@@ -114,9 +124,9 @@ static u32 stretch_run(u32 maxSeg)
         s_inPos += (float)STR_HS / s_tempo;
         seg++;
     }
-    if ((u32)s_inPos > STR_SEEK + 64)
+    if ((u32)s_inPos > STR_HIST + STR_SEEK + 64)
     {
-        u32 drop = (u32)s_inPos - STR_SEEK - 64;
+        u32 drop = (u32)s_inPos - STR_HIST - STR_SEEK - 64;
         memmove(s_in, s_in + 2 * drop, (s_inLen - drop) * 4);
         memmove(s_inMono, s_inMono + drop, (s_inLen - drop) * sizeof(float));
         s_inLen -= drop;
@@ -126,6 +136,38 @@ static u32 stretch_run(u32 maxSeg)
 }
 
 static void submit_frames(const u8 *samples, u32 len);
+static u32 pending_frames(u32 *queued);
+
+static void fill_stall(void)
+{
+    u32 queued, i;
+    while (s_voice && s_stretch && s_audioFill && s_playing && s_haveTail && s_fills < FILL_MAX && s_inLen >= STR_N + 2 * STR_SEEK &&
+           pending_frames(&queued) < s_rate * FILL_LOW_MS / 1000)
+    {
+        u32 back = STR_N + STR_SEEK + ((s_fills & 1) ? 700 : 0), start;
+        const s16 *a;
+        float g0 = s_fills ? s_fillGain : 1.0f, g1 = g0 * FILL_GAIN;
+        start = stretch_seek(s_inLen > back ? s_inLen - back : 0);
+        a = s_in + 2 * start;
+        for (i = 0; i < STR_HS; i++)
+        {
+            float g = g0 + (g1 - g0) * (float)i / (float)STR_HS, l = (float)a[2 * i] * g, q = (float)a[2 * i + 1] * g;
+            if (i < STR_OV)
+            {
+                float w = (float)i / (float)STR_OV;
+                l = (float)s_tail[2 * i] * (1.0f - w) + l * w;
+                q = (float)s_tail[2 * i + 1] * (1.0f - w) + q * w;
+            }
+            s_out[2 * i] = (s16)l;
+            s_out[2 * i + 1] = (s16)q;
+        }
+        for (i = 0; i < STR_OV * 2; i++) s_tail[i] = (s16)((float)a[2 * STR_HS + i] * g1);
+        s_fillGain = g1;
+        s_fills++;
+        s_fillFrames += STR_HS;
+        submit_frames((const u8 *)s_out, STR_HS * 4);
+    }
+}
 
 int xb_audio_init(void)
 {
@@ -260,6 +302,7 @@ static void sink_process(const u8 *samples, u32 len, u32 rate)
         s_stats.fillMs = (u32)((u64)pending * 1000 / s_rate);
         s_stats.ratioPermille = (u32)(s_tempo * 1000.0f + 0.5f);
         made = stretch_run(8);
+        if (made) s_fills = 0;
         if (made) submit_frames((const u8 *)s_out, made * 4);
         return;
     }
@@ -394,15 +437,17 @@ static DWORD WINAPI audio_thread(LPVOID p)
     (void)p;
     for (;;)
     {
-        WaitForSingleObject(s_aevent, 20);
+        WaitForSingleObject(s_aevent, 10);
         if (s_aquit) break;
         if (GetTickCount() - lastLog >= 10000)
         {
             lastLog = GetTickCount();
             if (s_voice && s_playing)
-                CX_INFO("[audio] queue %u ms, tempo %u/1000, ring %u, underruns +%u, dropped +%u/+%u", s_stats.fillMs,
+                CX_INFO("[audio] queue %u ms, tempo %u/1000, ring %u, underruns +%u, dropped +%u/+%u, filled %u ms, longest wait for the game %u ms", s_stats.fillMs,
                         s_stats.ratioPermille, (u32)(s_ringWr - s_ringRd), s_stats.underruns - lastUnder, s_stats.dropped - lastDrop,
-                        s_ringDropped - lastRingDrop);
+                        s_ringDropped - lastRingDrop, s_fillFrames * 1000 / s_rate, s_stallMs);
+            s_fillFrames = 0;
+            s_stallMs = 0;
             lastUnder = s_stats.underruns;
             lastDrop = s_stats.dropped;
             lastRingDrop = s_ringDropped;
@@ -415,6 +460,7 @@ static DWORD WINAPI audio_thread(LPVOID p)
             __lwsync();
             s_ringRd = s_ringRd + 1;
         }
+        fill_stall();
     }
     return 0;
 }
@@ -433,7 +479,18 @@ void xb_audio_start_thread(int hw)
 
 void xb_audio_sink(void *user, const u8 *samples, u32 len, u32 rate)
 {
+    static u64 last;
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER t;
     (void)user;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t);
+    if (last)
+    {
+        u32 ms = (u32)(((u64)t.QuadPart - last) * 1000 / (u64)freq.QuadPart);
+        if (ms > s_stallMs) s_stallMs = ms;
+    }
+    last = (u64)t.QuadPart;
     if (!s_athread)
     {
         sink_process(samples, len, rate);

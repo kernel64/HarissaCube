@@ -17,7 +17,7 @@ enum
 };
 
 static u32 level_bytes(u32 w, u32 h, u32 fmt);
-static void preload_tex(CxSystem *s, u32 line, CxGxTex *t);
+static void preload_tex(CxSystem *s, u32 line, u32 line2, CxGxTex *t);
 
 void cx_gx_tex_setup(CxSystem *s, u32 map, CxGxTex *t)
 {
@@ -29,6 +29,7 @@ void cx_gx_tex_setup(CxSystem *s, u32 map, CxGxTex *t)
     t->format = (image0 >> 20) & 15;
     t->addr = (image3 << 5) & g_cxRamMask;
     t->data = s->bus.ram + t->addr;
+    t->data2 = NULL;
     t->tlut = s->gx->tmem + (((tlut & 0x3FF) << 9) & (CX_TMEM_SIZE - 1));
     t->tlutFormat = (tlut >> 10) & 3;
     t->wrapS = mode0 & 3;
@@ -40,24 +41,27 @@ void cx_gx_tex_setup(CxSystem *s, u32 map, CxGxTex *t)
     t->maxLod = (float)((bp[0x84 + o] >> 8) & 0xFF) / 16.0f;
     t->tmem = 0;
     t->inval = g_cxTexQuickFmt && cx_gx_tex_quick_whole(t) ? g_cxTexInvalGen : 0;
-    if ((bp[0x8C + o] >> 21) & 1) preload_tex(s, bp[0x8C + o] & 0x7FFF, t);
+    if ((bp[0x8C + o] >> 21) & 1) preload_tex(s, bp[0x8C + o] & 0x7FFF, bp[0x90 + o] & 0x7FFF, t);
 }
 
-enum { PRE_SLOTS = 16, PRE_COPIES = 8 };
+enum { PRE_SLOTS = 64, PRE_COPIES = 8 };
 struct Preload
 {
     u32 line;
-    u32 bytes, cap, stamp;
+    u32 stamp;
     int copy;
-    u8 *data;
+    int ram;
 };
 static Preload s_pre[PRE_SLOTS];
-static u32 s_preStamp, s_preCopies[PRE_COPIES], s_preCopyNext;
+static u32 s_preStamp;
+static u32 s_preGen = 1;
+static u32 s_preCopies[PRE_COPIES], s_preCopyNext;
 
 void cx_gx_preload_reset(void)
 {
     u32 k;
     for (k = 0; k < PRE_SLOTS; k++) s_pre[k].line = 0, s_pre[k].copy = 0;
+    s_preGen++;
     for (k = 0; k < PRE_COPIES; k++) s_preCopies[k] = 0xFFFFFFFFu;
 }
 
@@ -69,30 +73,18 @@ void cx_gx_preload_copy(u32 addr)
     s_preCopies[s_preCopyNext++ % PRE_COPIES] = addr;
 }
 
-void cx_gx_preload(CxSystem *s)
+static Preload *preload_find(u32 line)
 {
-    const u32 *bp = s->gpu.bpRegs;
-    u32 info = bp[0x63], count = info & 0x7FFF, type = (info >> 15) & 3;
-    u32 src = (bp[0x60] << 5) & g_cxRamMask, line = bp[0x61] & 0x7FFF, bytes = count * (type == 3 ? 64u : 32u), k;
-    Preload *p = NULL;
-    CxGxBackend *be = s->softGpu ? NULL : s->gxBackend;
-    int copy = 0;
-    if (!count || !(info & 0xFFFFFF)) return;
-    if (be && be->preload)
-        for (k = 0; k < PRE_COPIES; k++)
-            if (s_preCopies[k] == src) copy = 1;
+    u32 k;
     for (k = 0; k < PRE_SLOTS; k++)
-        if (s_pre[k].line == line + 1) p = &s_pre[k];
-    if (be && !copy)
-    {
-        if (p)
-        {
-            if (p->copy && be->preload) be->preload(be->user, 0xFFFFFFFFu, line);
-            p->line = 0;
-            p->copy = 0;
-        }
-        return;
-    }
+        if (s_pre[k].line == line + 1) return &s_pre[k];
+    return NULL;
+}
+
+static Preload *preload_slot(CxGxBackend *be, u32 line)
+{
+    Preload *p = preload_find(line);
+    u32 k;
     if (!p)
     {
         p = &s_pre[0];
@@ -102,45 +94,114 @@ void cx_gx_preload(CxSystem *s)
             if (s_pre[k].stamp < p->stamp) p = &s_pre[k];
         }
         if (p->line && p->copy && be && be->preload) be->preload(be->user, 0xFFFFFFFFu, p->line - 1);
+        p->line = line + 1;
+        p->copy = 0;
     }
-    p->line = line + 1;
     p->stamp = ++s_preStamp;
-    p->copy = copy;
-    p->bytes = bytes;
+    p->ram = 0;
+    return p;
+}
+
+void cx_gx_preload(CxSystem *s)
+{
+    const u32 *bp = s->gpu.bpRegs;
+    u32 info = bp[0x63], count = info & 0x7FFF, type = (info >> 15) & 3;
+    u32 src = (bp[0x60] << 5) & g_cxRamMask, line = bp[0x61] & 0x7FFF, line2 = bp[0x62] & 0x7FFF, k;
+    Preload *p;
+    CxGxBackend *be = s->softGpu ? NULL : s->gxBackend;
+    int copy = 0, changed = 0;
+    if (!count || !(info & 0xFFFFFF)) return;
+    if (be && be->preload)
+        for (k = 0; k < PRE_COPIES; k++)
+            if (s_preCopies[k] == src) copy = 1;
+    p = preload_slot(be, line);
     if (copy)
     {
+        if (!p->copy) s->gpu.bpGen++;
+        p->copy = 1;
         be->preload(be->user, src, line);
         return;
     }
-    if (src >= g_cxRamAlloc) { p->line = 0; return; }
-    if (src + bytes > g_cxRamAlloc) p->bytes = bytes = g_cxRamAlloc - src;
-    if (p->cap < bytes)
+    if (p->copy)
     {
-        free(p->data);
-        p->data = (u8 *)malloc(bytes);
-        p->cap = p->data ? bytes : 0;
-        if (!p->data) { p->line = 0; return; }
+        if (be && be->preload) be->preload(be->user, 0xFFFFFFFFu, line);
+        p->copy = 0;
+        changed = 1;
     }
-    memcpy(p->data, s->bus.ram + src, bytes);
+    if (src >= g_cxRamAlloc) return;
+    if (type == 3)
+    {
+        static u8 s_half[2][4096];
+        u32 at = 0;
+        if (count > (g_cxRamAlloc - src) / 64) count = (g_cxRamAlloc - src) / 64;
+        while (at < count)
+        {
+            u32 n = count - at < 128 ? count - at : 128, i;
+            const u8 *r = s->bus.ram + src + at * 64;
+            for (i = 0; i < n; i++)
+            {
+                memcpy(s_half[0] + 32 * i, r + 64 * i, 32);
+                memcpy(s_half[1] + 32 * i, r + 64 * i + 32, 32);
+            }
+            changed |= cx_gx_tmem_put(s, (line + at) * 32, s_half[0], n * 32);
+            changed |= cx_gx_tmem_put(s, (line2 + at) * 32, s_half[1], n * 32);
+            at += n;
+        }
+    }
+    else
+    {
+        if (count > (g_cxRamAlloc - src) / 32) count = (g_cxRamAlloc - src) / 32;
+        changed = cx_gx_tmem_put(s, line * 32, s->bus.ram + src, count * 32) || changed;
+    }
+    if (changed)
+    {
+        s_preGen++;
+        s->gpu.bpGen++;
+    }
 }
 
-static void preload_tex(CxSystem *s, u32 line, CxGxTex *t)
+static void preload_tex(CxSystem *s, u32 line, u32 line2, CxGxTex *t)
 {
-    u32 k;
-    (void)s;
-    for (k = 0; k < PRE_SLOTS; k++)
+    Preload *p = preload_find(line);
+    u32 a = line * 32, b = line2 * 32, n, levels, w = t->width, h = t->height, fit = 0;
+    if (!p)
     {
-        Preload *p = &s_pre[k];
-        if (p->line != line + 1) continue;
-        p->stamp = ++s_preStamp;
-        if (p->copy) t->tmem = line + 1;
-        else if (p->data && level_bytes(t->width, t->height, t->format) <= p->bytes)
-        {
-            t->data = p->data;
-            t->minFilter &= 4;
-        }
+        u32 i, size = level_bytes(w, h, t->format);
+        p = preload_slot(s->softGpu ? NULL : s->gxBackend, line);
+        if (size > CX_TMEM_SIZE || a + size > CX_TMEM_SIZE) size = CX_TMEM_SIZE - a;
+        for (i = 0; i < size && !s->gx->tmem[a + i]; i++) {}
+        p->ram = i == size;
+    }
+    p->stamp = ++s_preStamp;
+    if (p->copy)
+    {
+        t->tmem = line + 1;
         return;
     }
+    if (p->ram) return;
+    levels = cx_gx_tex_levels(t);
+    for (n = 0; n < levels; n++)
+    {
+        u32 size = level_bytes(w, h, t->format), c = b;
+        if (t->format == FMT_RGBA8)
+        {
+            size /= 2;
+            if (b + size > CX_TMEM_SIZE) break;
+            c += size;
+        }
+        if (a + size > CX_TMEM_SIZE) break;
+        b = a + size;
+        a = c;
+        w = w > 1 ? w >> 1 : 1;
+        h = h > 1 ? h >> 1 : 1;
+        fit++;
+    }
+    if (!fit) return;
+    if (fit < levels) t->minFilter &= 4;
+    t->data = s->gx->tmem + line * 32;
+    t->data2 = s->gx->tmem + line2 * 32;
+    t->tmem = line + 1;
+    t->inval = s_preGen;
 }
 
 static u8 x4(u32 v) { return (u8)(v * 17); }
@@ -176,7 +237,7 @@ static void decode16(u32 v, u32 fmt, u8 *o)
 static void texel(const CxGxTex *t, u32 x, u32 y, u8 *o)
 {
     const u8 *d = t->data;
-    u32 bw, bh, bytes, row, idx, v;
+    u32 bw, bh, bytes, row, idx, v, x0 = x, y0 = y;
     switch (t->format)
     {
     case FMT_I4: case FMT_C4: case FMT_CMPR: bw = 8; bh = 8; bytes = 32; break;
@@ -211,6 +272,12 @@ static void texel(const CxGxTex *t, u32 x, u32 y, u8 *o)
         decode16(cx_load_be16(d + 2 * idx), 2, o);
         break;
     case FMT_RGBA8:
+        if (t->data2)
+        {
+            u32 at = ((y0 / bh) * row + x0 / bw) * 32 + 2 * idx;
+            put(o, t->data[at + 1], t->data2[at], t->data2[at + 1], t->data[at]);
+            break;
+        }
         put(o, d[2 * idx + 1], d[32 + 2 * idx], d[32 + 2 * idx + 1], d[2 * idx]);
         break;
     case FMT_C4:
@@ -308,7 +375,15 @@ static void level_of(const CxGxTex *t, u32 n, CxGxTex *l)
     *l = *t;
     for (i = 0; i < n && (l->width > 1 || l->height > 1); i++)
     {
-        l->data += level_bytes(l->width, l->height, l->format);
+        u32 bytes = level_bytes(l->width, l->height, l->format);
+        if (l->data2)
+        {
+            const u8 *next = l->data + (l->format == FMT_RGBA8 ? bytes / 2 : bytes);
+            l->data = l->data2 + (l->format == FMT_RGBA8 ? bytes / 2 : 0);
+            l->data2 = next;
+        }
+        else
+            l->data += bytes;
         l->width = l->width > 1 ? l->width >> 1 : 1;
         l->height = l->height > 1 ? l->height >> 1 : 1;
     }
@@ -386,6 +461,11 @@ void cx_gx_tex_decode(const CxGxTex *t, u32 *argb, u32 pitch)
     u32 bw = 4, bh = 4, bytes = 32, bx, by, row, n, i, x, y;
     u32 blk[64], pal[256];
     const u8 *d = t->data;
+    if (t->data2 && t->format == FMT_RGBA8)
+    {
+        cx_gx_tex_decode_ref(t, argb, pitch);
+        return;
+    }
     switch (t->format)
     {
     case FMT_I4: case FMT_C4: case FMT_CMPR: bw = 8; bh = 8; break;
@@ -519,6 +599,24 @@ static u64 hash_bytes(u64 h, const u8 *p, u32 n, u32 step)
     return h;
 }
 
+static u64 hash_tmem(const CxGxTex *t)
+{
+    u64 h = 0xCBF29CE484222325ull ^ ((u64)t->format << 40) ^ ((u64)t->width << 20) ^ t->height;
+    u32 n, levels = cx_gx_tex_levels(t);
+    for (n = 0; n < levels; n++)
+    {
+        CxGxTex l;
+        u32 bytes;
+        level_of(t, n, &l);
+        bytes = level_bytes(l.width, l.height, l.format);
+        if (t->format == FMT_RGBA8) h = hash_bytes(hash_bytes(h, l.data, bytes / 2, 8), l.data2, bytes / 2, 8);
+        else h = hash_bytes(h, l.data, bytes, 8);
+    }
+    if (t->format == FMT_C4 || t->format == FMT_C8 || t->format == FMT_C14X2)
+        h = hash_bytes(h ^ t->tlutFormat, t->tlut, t->format == FMT_C4 ? 32 : t->format == FMT_C8 ? 512 : 1024, 8);
+    return h;
+}
+
 u32 g_cxTexQuickFull;
 int g_cxTexQuickFullForce = -1;
 u32 g_cxTexQuickFmt;
@@ -534,6 +632,7 @@ u64 cx_gx_tex_hash_quick(const CxGxTex *t, u32 lines)
 {
     u32 bytes = level_bytes(t->width, t->height, t->format), step;
     u64 h = 0xCBF29CE484222325ull ^ ((u64)t->format << 40) ^ ((u64)t->width << 20) ^ t->height;
+    if (t->data2) return hash_tmem(t);
     if (!lines) lines = 1;
     step = bytes <= g_cxTexQuickFull && (!g_cxTexQuickFmt || ((g_cxTexQuickFmt >> (t->format & 31)) & 1)) ? 8 : bytes / lines;
     step = step <= 8 ? 8 : (step + 127) & ~127u;
@@ -550,10 +649,18 @@ u64 cx_gx_tex_hash_quick(const CxGxTex *t, u32 lines)
     return h;
 }
 
+u64 cx_gx_tex_hash_whole(const CxGxTex *t)
+{
+    u32 bytes = level_bytes(t->width, t->height, t->format);
+    if (t->data2) return hash_tmem(t);
+    return t->addr + bytes <= g_cxRamAlloc ? hash_bytes(0xCBF29CE484222325ull, t->data, bytes, 8) : 1;
+}
+
 u64 cx_gx_tex_hash(const CxGxTex *t)
 {
     u32 bytes = level_bytes(t->width, t->height, t->format), step = 8;
     u64 h = 0xCBF29CE484222325ull ^ ((u64)t->format << 40) ^ ((u64)t->width << 20) ^ t->height;
+    if (t->data2) return hash_tmem(t);
     if (bytes > 8192) step = (bytes / 1024) & ~7u;
     if (t->addr + bytes <= g_cxRamAlloc) h = hash_bytes(h, t->data, bytes, step);
     if (t->format == FMT_C4 || t->format == FMT_C8 || t->format == FMT_C14X2)

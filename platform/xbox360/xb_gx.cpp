@@ -23,6 +23,7 @@ void CachePath(char *path, size_t n, const char *name);
 #define EDRAM_EFB_ZCOLOR 1248
 #define EDRAM_CONVERT 1512
 #define XFB_SLOTS 8
+#define COPY_LOW_MB 24
 #define COPY_SLOTS 128
 #define MAX_TEXTURES 2500
 #define GARBAGE_BYTES (16u << 20)
@@ -44,6 +45,8 @@ struct ShaderRef
     int state;
 };
 
+enum { TEX_BUSY = 60 };
+
 struct TexEntry
 {
     IDirect3DTexture9 *tex;
@@ -52,15 +55,26 @@ struct TexEntry
     u32 checked;
     u32 used;
     u32 gen;
+    u32 fullAt;
+    u32 changedAt;
+    u32 changes;
+    u64 whole;
     u32 inval;
     CxGxTex src;
     int tiled;
+    int dxt;
 };
 
 enum { LIVE_MAX = 16, RB_W = 1024, RB_H = 512 };
 
+enum { COPY_WORDS = 64 };
+
 struct CopySlot
 {
+    u32 word[COPY_WORDS], wordAt[COPY_WORDS], words;
+    u32 wordKey[4];
+    u32 stride;
+    u64 changedVi;
     IDirect3DTexture9 *tex;
     u32 texW, texH;
     u32 addr, x, y, w, h, half;
@@ -68,6 +82,7 @@ struct CopySlot
     u32 format;
     u32 used;
     u64 usedVi;
+    int drawn;
     int valid;
 };
 
@@ -78,6 +93,14 @@ struct PreSlot
     u32 texW, texH;
     u32 line;
     u32 stamp;
+};
+
+enum { POOL_SLOTS = 12 };
+struct PoolSlot
+{
+    IDirect3DTexture9 *tex;
+    u32 texW, texH;
+    u32 frame;
 };
 
 struct XfbSlot
@@ -126,6 +149,9 @@ struct XbGx
     struct RbLast { u32 addr, len; u8 *data; } rbLast[LIVE_MAX];
     u32 xfbCopies;
     u32 lowMemPasses, garbageNow;
+    int dxtOn, texFailed;
+    u32 texFails, dxtMoved;
+    void *hog;
     u32 garbageBytes;
     char shotPath[260];
     std::map<u64, ShaderRef> shaders;
@@ -142,6 +168,7 @@ struct XbGx
     std::vector<IDirect3DTexture9 *> garbage;
     std::vector<u32> decodeBuf;
     CopySlot copies[COPY_SLOTS];
+    PoolSlot pool[POOL_SLOTS];
     PreSlot pre[PRE_SLOTS];
     u32 preStamp;
     u32 copyGen;
@@ -246,16 +273,21 @@ static void slow_check(u64 t0, const char *what, u32 a, u32 b)
 
 int g_gxCpuTransform;
 int g_gxTexQuick = 64;
+int g_gxTexBusy = 1;
 int g_gxNoPix;
 int g_gxZResolve = 1;
 int g_gxZBlendOld;
 int g_gxLogicBlend = 1;
 int g_gxTexLowMb = 48;
+int g_gxTexDxt = 1;
+int g_gxTexDxtMb = 64;
+int g_gxMemHog;
 void (*g_xbExitStep)(const char *step);
 int g_gxNoCall;
 int g_gxVbRing;
 volatile u32 g_xbViW, g_xbViH;
 volatile u32 g_xbRamXfbW, g_xbRamXfbH, g_xbRamXfbLine;
+volatile u32 g_xbRamXfbX0, g_xbRamXfbX1, g_xbRamXfbY0, g_xbRamXfbY1;
 u32 g_gxSkipTex;
 int g_gxDrawMode;
 int g_gxNoBreak;
@@ -669,15 +701,89 @@ static void retire(XbGx *x, IDirect3DTexture9 *t)
     if (SUCCEEDED(t->GetLevelDesc(0, &d))) x->garbageBytes += d.Width * d.Height * 4;
 }
 
-static IDirect3DTexture9 *upload(XbGx *x, const CxGxTex *t, int tiled = 0)
+static IDirect3DTexture9 *upload_dxt(XbGx *x, const CxGxTex *t, int *dxt)
+{
+    IDirect3DTexture9 *tex = NULL;
+    D3DLOCKED_RECT lr;
+    u32 levels = cx_gx_tex_levels(t), n, bx, by, k;
+    if ((t->width & 3) || (t->height & 3)) { *dxt = -1; return NULL; }
+    for (n = 0; n < levels; n++)
+    {
+        CxGxTex l;
+        u32 blocks;
+        const u8 *b;
+        cx_gx_tex_level(t, n, &l);
+        blocks = ((l.width + 7) / 8) * ((l.height + 7) / 8) * 4;
+        for (k = 0, b = l.data; k < blocks; k++, b += 8)
+        {
+            u32 idx = cx_load_be32(b + 4);
+            if (cx_load_be16(b) <= cx_load_be16(b + 2) && (idx & (idx >> 1) & 0x55555555u)) { *dxt = -1; return NULL; }
+        }
+    }
+    if (FAILED(x->dev->CreateTexture(t->width, t->height, levels, 0, D3DFMT_LIN_DXT1, D3DPOOL_DEFAULT, &tex, NULL)) || !tex) return NULL;
+    for (n = 0; n < levels; n++)
+    {
+        CxGxTex l;
+        u32 bw, bh, row;
+        cx_gx_tex_level(t, n, &l);
+        bw = (l.width + 3) / 4;
+        bh = (l.height + 3) / 4;
+        row = ((l.width + 7) / 8) * 32;
+        if (FAILED(tex->LockRect(n, &lr, NULL, 0))) continue;
+        for (by = 0; by < bh; by++)
+        {
+            u16 *d = (u16 *)((u8 *)lr.pBits + by * lr.Pitch);
+            for (bx = 0; bx < bw; bx++, d += 4)
+            {
+                const u8 *b = l.data + (by >> 1) * row + (bx >> 1) * 32 + ((by & 1) * 2 + (bx & 1)) * 8;
+                u32 i = cx_load_be32(b + 4);
+                i = ((i & 0x33333333u) << 2) | ((i >> 2) & 0x33333333u);
+                i = ((i & 0x0F0F0F0Fu) << 4) | ((i >> 4) & 0x0F0F0F0Fu);
+                d[0] = cx_load_be16(b);
+                d[1] = cx_load_be16(b + 2);
+                d[2] = (u16)(((i >> 16) & 0xFF) << 8 | (i >> 24));
+                d[3] = (u16)((i & 0xFF) << 8 | ((i >> 8) & 0xFF));
+            }
+        }
+        tex->UnlockRect(n);
+    }
+    *dxt = 1;
+    return tex;
+}
+
+static void texture_failed(XbGx *x, const CxGxTex *t)
+{
+    x->texFails++;
+    x->texFailed = 1;
+    x->dxtOn = 1;
+    if (x->texFails <= 8 || !(x->texFails & 1023))
+        CX_WARN("[xgx] no memory for the texture %08X %ux%u f%u (%u failures, %u textures): drawn white", t->addr, t->width, t->height,
+                t->format, x->texFails, (u32)x->textures.size());
+}
+
+static IDirect3DTexture9 *upload(XbGx *x, const CxGxTex *t, int *dxt, int tiled = 0)
 {
     IDirect3DTexture9 *tex = NULL;
     D3DLOCKED_RECT lr;
     u32 y, w = t->width, h = t->height, levels = tiled ? 1 : cx_gx_tex_levels(t), n;
     u64 d0 = now();
+    if (t->format == 14 && !tiled && *dxt >= 0 && (g_gxTexDxt >= 2 || (g_gxTexDxt && x->dxtOn)))
+    {
+        tex = upload_dxt(x, t, dxt);
+        if (tex)
+        {
+            x->stats.textureUploads++;
+            x->stats.tDecode += now() - d0;
+            return tex;
+        }
+    }
+    if (*dxt > 0) *dxt = 0;
     if (x->decodeBuf.size() < w * h) x->decodeBuf.resize(w * h);
     if (FAILED(x->dev->CreateTexture(w, h, levels, 0, tiled ? D3DFMT_A8R8G8B8 : D3DFMT_LIN_A8R8G8B8, D3DPOOL_DEFAULT, &tex, NULL)) || !tex)
+    {
+        texture_failed(x, t);
         return NULL;
+    }
     for (n = 0; n < levels; n++)
     {
         CxGxTex l;
@@ -708,16 +814,27 @@ static u64 tex_key(XbGx *x, const CxGxTex *t)
 static void tex_refresh(XbGx *x, TexEntry *e, const CxGxTex *t)
 {
     int changed, force = e->gen != g_cxTexWriteGen;
-    u64 h = 0, q = 0;
+    u64 h = 0, q = 0, w = 0;
     e->checked = x->frame;
     e->inval = t->inval;
     e->gen = g_cxTexWriteGen;
-    if (g_gxTexQuick)
+    if (t->data2)
+    {
+        w = cx_gx_tex_hash_whole(t);
+        changed = w != e->whole;
+    }
+    else if (g_gxTexBusy && e->changes >= 2 && x->frame - e->changedAt <= TEX_BUSY)
+    {
+        w = cx_gx_tex_hash_whole(t);
+        changed = w != e->whole;
+    }
+    else if (g_gxTexQuick)
     {
         q = cx_gx_tex_hash_quick(t, g_gxTexQuick);
         changed = q != e->quick;
-        if (!changed && (!((x->frame + (t->addr >> 5)) & 15) || force))
+        if (!changed && ((g_gxTexBusy ? x->frame - e->fullAt >= 16 : !((x->frame + (t->addr >> 5)) & 15)) || force))
         {
+            e->fullAt = x->frame;
             h = cx_gx_tex_hash(t);
             changed = h != e->hash;
         }
@@ -730,7 +847,9 @@ static void tex_refresh(XbGx *x, TexEntry *e, const CxGxTex *t)
     if (changed)
     {
         u64 tu = now();
-        IDirect3DTexture9 *n = upload(x, t, e->tiled);
+        IDirect3DTexture9 *n;
+        if (e->dxt < 0) e->dxt = 0;
+        n = upload(x, t, &e->dxt, e->tiled);
         slow_check(tu, "texture update", t->width, t->height);
         if (n)
         {
@@ -739,13 +858,85 @@ static void tex_refresh(XbGx *x, TexEntry *e, const CxGxTex *t)
         }
         e->hash = h ? h : cx_gx_tex_hash(t);
         e->quick = g_gxTexQuick ? (q ? q : cx_gx_tex_hash_quick(t, g_gxTexQuick)) : 0;
+        e->changes = x->frame - e->changedAt <= TEX_BUSY ? e->changes + 1 : 1;
+        e->changedAt = x->frame;
+        e->whole = w ? w : t->data2 || (g_gxTexBusy && e->changes >= 2) ? cx_gx_tex_hash_whole(t) : 0;
     }
+}
+
+static void copy_block(u32 format, u32 *bw, u32 *bh, u32 *bytes)
+{
+    *bw = *bh = 4;
+    *bytes = 32;
+    switch (format)
+    {
+    case 0: *bw = 8; *bh = 8; break;
+    case 1: case 2: case 7: case 8: case 9: case 10: *bw = 8; break;
+    case 6: *bytes = 64; break;
+    }
+}
+
+static u32 copy_words(XbGx *x, CopySlot *s, int set)
+{
+    const u32 *ram;
+    u32 i, n = 0;
+    if (set)
+    {
+        u32 tw = s->half ? s->w / 2 : s->w, th = s->half ? s->h / 2 : s->h, bw, bh, bytes, row, rows, a = s->addr & g_cxRamMask;
+        copy_block(s->format, &bw, &bh, &bytes);
+        row = (tw + bw - 1) / bw * bytes;
+        rows = (th + bh - 1) / bh;
+        if (s->stride < row) s->stride = row;
+        s->changedVi = 0;
+        if (s->wordKey[0] != s->addr || s->wordKey[1] != (tw << 16 | th) || s->wordKey[2] != s->format || s->wordKey[3] != s->stride)
+        {
+            s->wordKey[0] = s->addr;
+            s->wordKey[1] = tw << 16 | th;
+            s->wordKey[2] = s->format;
+            s->wordKey[3] = s->stride;
+            s->words = 0;
+            if (row && rows && a < g_cxRamAlloc && s->stride * (rows - 1) + row <= g_cxRamAlloc - a)
+            {
+                u32 k = row * rows / 256;
+                k = k < 8 ? 8 : k > COPY_WORDS ? COPY_WORDS : k;
+                for (i = 0; i < k; i++) s->wordAt[i] = i * rows / k * s->stride + (i * 292 % row & ~3u);
+                s->words = k;
+            }
+        }
+    }
+    if (!s->words) return 0;
+    ram = (const u32 *)cx_ram(x->sys, s->addr);
+    for (i = 0; i < s->words; i++) __dcbt(s->wordAt[i], ram);
+    if (set)
+        for (i = 0; i < s->words; i++) s->word[i] = ram[s->wordAt[i] >> 2];
+    else
+        for (i = 0; i < s->words; i++) n += ram[s->wordAt[i] >> 2] != s->word[i];
+    return n;
+}
+
+int g_gxCopyCheck = 1;
+static int copy_ram_changed(XbGx *x, CopySlot *s)
+{
+    u64 f = cpu_frames(x);
+    if (!g_gxCopyCheck || s->usedVi == f || ((g_gxCopyLive >> (s->format & 15)) & 1)) return 0;
+    if (copy_words(x, s, 0) * 8 <= s->words)
+    {
+        s->changedVi = 0;
+        return 0;
+    }
+    if (!s->changedVi) s->changedVi = f + 1;
+    if (f + 1 < s->changedVi + 2) return 0;
+    s->valid = 0;
+    x->copyGen++;
+    if (x->stats.copiesGone++ < 4)
+        CX_INFO("[xgx] EFB copy %08X %ux%u f%u made at frame %u dropped: the game wrote other data there", s->addr, s->w, s->h, s->format, s->made);
+    return 1;
 }
 
 static IDirect3DTexture9 *get_texture(XbGx *x, const CxGxTex *t, float *map)
 {
     u32 i, best = COPY_SLOTS;
-    if (t->tmem)
+    if (t->tmem && !t->data2)
         for (i = 0; i < PRE_SLOTS; i++)
         {
             PreSlot *ps = &x->pre[i];
@@ -757,16 +948,17 @@ static IDirect3DTexture9 *get_texture(XbGx *x, const CxGxTex *t, float *map)
             x->stats.efbCopyHits++;
             return ps->tex;
         }
-    for (i = 0; i < COPY_SLOTS; i++)
+    for (i = 0; i < COPY_SLOTS && !t->data2; i++)
     {
         const CopySlot *c = &x->copies[i];
         if (c->valid && c->addr == t->addr && (best == COPY_SLOTS || c->made >= x->copies[best].made)) best = i;
     }
-    if (best < COPY_SLOTS)
+    if (best < COPY_SLOTS && !copy_ram_changed(x, &x->copies[best]))
     {
         const CopySlot *c = &x->copies[best];
         x->copies[best].used = x->xfbCopies;
         x->copies[best].usedVi = cpu_frames(x);
+        x->copies[best].drawn = 1;
         map[0] = 1.0f / (float)c->texW;
         map[1] = 1.0f / (float)c->texH;
         map[2] = map[3] = 0.0f;
@@ -795,13 +987,14 @@ static IDirect3DTexture9 *get_texture(XbGx *x, const CxGxTex *t, float *map)
         {
             TexEntry *e = &it->second;
             e->used = x->frame;
-            if (e->checked != x->frame || e->inval != t->inval) tex_refresh(x, e, t);
+            if ((e->checked != x->frame && !t->data2) || e->inval != t->inval) tex_refresh(x, e, t);
             return e->tex;
         }
         {
             TexEntry e;
             u64 tu = now();
-            e.tex = upload(x, t);
+            e.dxt = 0;
+            e.tex = upload(x, t, &e.dxt);
             slow_check(tu, "texture upload", t->width, t->height);
             if (!e.tex) return x->dummy;
             e.hash = cx_gx_tex_hash(t);
@@ -809,6 +1002,10 @@ static IDirect3DTexture9 *get_texture(XbGx *x, const CxGxTex *t, float *map)
             e.checked = e.used = x->frame;
             e.gen = g_cxTexWriteGen;
             e.inval = t->inval;
+            e.fullAt = x->frame - ((t->addr >> 5) & 15);
+            e.changedAt = x->frame - TEX_BUSY - 1;
+            e.changes = 0;
+            e.whole = t->data2 ? cx_gx_tex_hash_whole(t) : 0;
             e.src = *t;
             e.tiled = 0;
             x->textures[key] = e;
@@ -841,7 +1038,7 @@ static void bind_maps(XbGx *x, const CxGxPipe *p, float (*c)[4])
         }
         {
             XbGx::Bound *b = &x->bound[m];
-            u64 key = tex_key(x, t);
+            u64 key = tex_key(x, t) ^ (t->data2 ? (u64)t->inval * 0x9E3779B97F4A7C15ull : 0);
             u32 tf = (indMaps & (1u << m)) ? 0 : (u32)s_view.texFilter;
             u32 magLin = tf == 1 ? 0 : tf == 2 ? 1 : (t->linear ? 1 : 0), minLin = tf == 1 ? 0 : tf == 2 ? 1 : (t->minFilter >= 4 ? 1 : 0);
             u32 mip = cx_gx_tex_levels(t) > 1 ? (t->minFilter & 3) : 0, minLevel = (u32)t->minLod;
@@ -2159,17 +2356,47 @@ static TexEntry *copy_parent(XbGx *x, const CxGxCopy *c, D3DPOINT *at)
         if (e->checked != x->frame) tex_refresh(x, e, t);
         if (!e->tiled)
         {
-            IDirect3DTexture9 *n = upload(x, t, 1);
+            int dxt = 0;
+            IDirect3DTexture9 *n = upload(x, t, &dxt, 1);
             if (!n) return NULL;
             retire(x, e->tex);
             e->tex = n;
             e->tiled = 1;
+            e->dxt = 0;
             CX_INFO("[xgx] texture %08X %ux%u f%u takes EFB copies into its parts (%ux%u at %u,%u)", t->addr, t->width, t->height, t->format,
                     tw, th, px, py);
         }
         at->x = (LONG)px;
         at->y = (LONG)py;
         return e;
+    }
+    return NULL;
+}
+
+static void pool_put(XbGx *x, IDirect3DTexture9 *t, u32 w, u32 h)
+{
+    u32 i, best = 0;
+    for (i = 0; i < POOL_SLOTS; i++)
+    {
+        if (!x->pool[i].tex) { best = i; break; }
+        if (x->pool[i].frame < x->pool[best].frame) best = i;
+    }
+    retire(x, x->pool[best].tex);
+    x->pool[best].tex = t;
+    x->pool[best].texW = w;
+    x->pool[best].texH = h;
+    x->pool[best].frame = x->frame;
+}
+
+static IDirect3DTexture9 *pool_take(XbGx *x, u32 w, u32 h)
+{
+    u32 i;
+    for (i = 0; i < POOL_SLOTS; i++)
+    {
+        IDirect3DTexture9 *t = x->pool[i].tex;
+        if (!t || x->pool[i].texW != w || x->pool[i].texH != h) continue;
+        x->pool[i].tex = NULL;
+        return t;
     }
     return NULL;
 }
@@ -2191,10 +2418,30 @@ static void convert_copy(XbGx *x, CopySlot *s, const CxGxCopy *c)
     ah = (th + 7) & ~7u;
     if (s->tex && (s->texW != aw || s->texH != ah))
     {
-        retire(x, s->tex);
+        pool_put(x, s->tex, s->texW, s->texH);
         s->tex = NULL;
     }
-    if (!s->tex && FAILED(x->dev->CreateTexture(aw, ah, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &s->tex, NULL))) s->tex = NULL;
+    if (!s->tex) s->tex = pool_take(x, aw, ah);
+    if (!s->tex && FAILED(x->dev->CreateTexture(aw, ah, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &s->tex, NULL)))
+    {
+        u32 i, best = COPY_SLOTS;
+        s->tex = NULL;
+        for (i = 0; i < COPY_SLOTS; i++)
+        {
+            CopySlot *o = &x->copies[i];
+            if (o != s && o->tex && (o->drawn || !o->valid) && o->texW == aw && o->texH == ah && (best == COPY_SLOTS || o->usedVi < x->copies[best].usedVi)) best = i;
+        }
+        if (best < COPY_SLOTS && (!x->copies[best].valid || x->copies[best].usedVi + 2 < cpu_frames(x)))
+        {
+            s->tex = x->copies[best].tex;
+            x->copies[best].tex = NULL;
+            x->copies[best].valid = 0;
+        }
+        x->texFailed = 1;
+        if (++x->texFails <= 8 || !(x->texFails & 1023))
+            CX_WARN("[xgx] no memory for the EFB copy %08X %ux%u (%u failures): %s", c->dest, tw, th, x->texFails,
+                    s->tex ? "an older copy's texture taken" : "lost");
+    }
     if (!s->tex || !ps || !x->copySrc) return;
     s->texW = aw;
     s->texH = ah;
@@ -2556,7 +2803,8 @@ int g_gxCopyRam = 1;
 void xb_gx_copies_to_ram(XbGx *x)
 {
     enum { RW = 960, RH = 720 };
-    u32 i, n = 0;
+    u32 i, n = 0, gone = 0;
+    u8 other[COPY_SLOTS];
     static u32 untiled[RW * RH];
     CxGxCopy id;
     IDirect3DPixelShader9 *ps;
@@ -2577,6 +2825,11 @@ void xb_gx_copies_to_ram(XbGx *x)
     for (i = 0; i < COPY_SLOTS; i++)
     {
         CopySlot *s = &x->copies[i];
+        other[i] = (u8)(g_gxCopyCheck && s->valid && s->tex && !((g_gxCopyLive >> (s->format & 15)) & 1) && copy_words(x, s, 0));
+    }
+    for (i = 0; i < COPY_SLOTS; i++)
+    {
+        CopySlot *s = &x->copies[i];
         u32 tw, th, bw, bh, bytes, len, k;
         D3DVIEWPORT9 vp;
         D3DRECT r;
@@ -2587,14 +2840,9 @@ void xb_gx_copies_to_ram(XbGx *x)
         tw = s->half ? s->w / 2 : s->w;
         th = s->half ? s->h / 2 : s->h;
         if (!tw || !th || tw > CX_EFB_W || th > CX_EFB_H) continue;
-        switch (s->format)
-        {
-        case 0: bw = 8; bh = 8; bytes = 32; break;
-        case 1: case 2: case 7: case 8: case 9: case 10: bw = 8; bh = 4; bytes = 32; break;
-        case 6: bw = 4; bh = 4; bytes = 64; break;
-        default: bw = 4; bh = 4; bytes = 32; break;
-        }
-        len = ((tw + bw - 1) / bw) * ((th + bh - 1) / bh) * bytes;
+        if (other[i]) { gone++; continue; }
+        copy_block(s->format, &bw, &bh, &bytes);
+        len = s->stride * ((th + bh - 1) / bh);
         if ((s->addr & g_cxRamMask) >= g_cxRamAlloc || len > g_cxRamAlloc - (s->addr & g_cxRamMask)) continue;
         x->dev->SetRenderTarget(0, x->convert);
         x->dev->SetRenderTarget(1, NULL);
@@ -2636,16 +2884,21 @@ void xb_gx_copies_to_ram(XbGx *x)
         for (k = 0; k < RW * RH * 4; k += 128) __dcbf(k, lr.pBits);
         XGUntileSurface(untiled, RW * 4, NULL, lr.pBits, RW, RH, NULL, 4);
         x->shotTex->UnlockRect(0);
-        encode_copy(cx_ram(x->sys, s->addr), untiled, RW, tw, th, s->format);
+        if (s->stride == (tw + bw - 1) / bw * bytes) encode_copy(cx_ram(x->sys, s->addr), untiled, RW, tw, th, s->format);
+        else
+            for (k = 0; k < th; k += bh)
+                encode_copy(cx_ram(x->sys, s->addr) + k / bh * s->stride, untiled + k * RW, RW, tw, th - k < bh ? th - k : bh, s->format);
         n++;
     }
+    for (i = 0; i < COPY_SLOTS; i++)
+        if (x->copies[i].valid && x->copies[i].tex && !other[i]) copy_words(x, &x->copies[i], 1);
     x->curPs = NULL;
     invalidate_states(x);
     bind_efb(x);
     {
         MEMORYSTATUS ms;
         GlobalMemoryStatus(&ms);
-        CX_INFO("[xgx] %u texture copies written to RAM (%u MB free)", n, (u32)(ms.dwAvailPhys >> 20));
+        CX_INFO("[xgx] %u texture copies written to RAM, %u left out (other data there now) (%u MB free)", n, gone, (u32)(ms.dwAvailPhys >> 20));
     }
 }
 
@@ -2801,8 +3054,11 @@ static void xg_copy(void *user, const CxGxCopy *c)
             s->h = c->h;
             s->half = c->half;
             s->format = c->format;
+            s->stride = c->stride;
+            copy_words(x, s, 1);
             s->used = x->xfbCopies;
             s->usedVi = cpu_frames(x);
+            s->drawn = 0;
             s->made = x->frame;
             s->valid = 1;
             x->copyGen++;
@@ -2893,6 +3149,7 @@ static u8 yuv_clamp(s32 v) { return (u8)(v < 0 ? 0 : v > 255 ? 255 : v); }
 void xb_gx_present_ram(XbGx *x, u32 xfbAddr, void (*overlay)(void *user), void *user)
 {
     u32 w = g_xbRamXfbW, h = g_xbRamXfbH, lineBytes = g_xbRamXfbLine, addr = xfbAddr & g_cxRamMask, y, k;
+    u32 boxed = g_xbRamXfbX1, x0 = g_xbRamXfbX0 & ~1u, x1 = (g_xbRamXfbX1 + 1) & ~1u, y0 = g_xbRamXfbY0, y1 = g_xbRamXfbY1;
     XfbSlot *r = &x->xfb[XFB_SLOTS];
     D3DLOCKED_RECT lr;
     if (w > CX_EFB_W) w = CX_EFB_W;
@@ -2912,8 +3169,22 @@ void xb_gx_present_ram(XbGx *x, u32 xfbAddr, void (*overlay)(void *user), void *
                 for (y = 0; y < h; y++)
                 {
                     const u8 *src = x->sys->bus.ram + addr + y * lineBytes;
-                    u32 *d = (u32 *)((u8 *)lr.pBits + y * lr.Pitch);
-                    for (k = 0; k < w; k += 2, src += 4)
+                    u32 *d = (u32 *)((u8 *)lr.pBits + y * lr.Pitch), end = w;
+                    k = 0;
+                    if (boxed)
+                    {
+                        u32 j;
+                        if (y < y0 || y >= y1) k = end = 0;
+                        else
+                        {
+                            k = x0;
+                            if (x1 < end) end = x1;
+                        }
+                        for (j = 0; j < w; j++)
+                            if (j < k || j >= end) d[j] = 0xFF000000u;
+                        src += k * 2;
+                    }
+                    for (; k < end; k += 2, src += 4)
                     {
                         s32 y0 = (src[0] - 16) * 298, y1 = (src[2] - 16) * 298, u = src[1] - 128, v = src[3] - 128;
                         s32 cr = 409 * v + 128, cg = -100 * u - 208 * v + 128, cb = 516 * u + 128;
@@ -3238,23 +3509,79 @@ void xb_gx_present(XbGx *x, u32 xfbAddr, void (*overlay)(void *user), void *user
     {
         static u32 stage;
         u32 lowAge = 0, freeMb = 0;
-        if (g_gxTexLowMb && !(x->frame & 31))
+        if (g_gxTexLowMb && (!(x->frame & 31) || x->texFailed))
         {
             MEMORYSTATUS ms;
             GlobalMemoryStatus(&ms);
             freeMb = (u32)(ms.dwAvailPhys >> 20);
-            if (freeMb >= (u32)g_gxTexLowMb) stage = 0;
+            if (g_gxTexDxt == 1 && (freeMb < (u32)g_gxTexDxtMb || x->texFailed))
+            {
+                std::map<u64, TexEntry>::iterator it = x->textures.begin();
+                u32 n = 0, bytes = 0, max = x->texFailed ? 64u << 20 : 8u << 20;
+                if (!x->dxtOn) CX_INFO("[xgx] %u MB free: compressed textures stay compressed from here", freeMb);
+                x->dxtOn = 1;
+                while (it != x->textures.end() && bytes < max)
+                {
+                    TexEntry *e = &it->second;
+                    if (e->src.format == 14 && !e->dxt && !e->tiled && e->tex)
+                    {
+                        bytes += e->src.width * e->src.height * 4;
+                        retire(x, e->tex);
+                        x->textures.erase(it++);
+                        n++;
+                    }
+                    else
+                        ++it;
+                }
+                if (n)
+                {
+                    x->garbageNow = 1;
+                    x->dxtMoved += n;
+                    CX_INFO("[xgx] %u MB free: %u decoded textures (%u KB) to be kept compressed (%u so far)", freeMb, n, bytes >> 10, x->dxtMoved);
+                }
+            }
+            if (freeMb >= (u32)g_gxTexLowMb && !x->texFailed) stage = 0;
             else
             {
                 lowAge = stage ? 4 : 60;
                 stage++;
                 x->lowMemPasses++;
             }
+            x->texFailed = 0;
         }
         if (lowAge)
         {
             std::map<u64, TexEntry>::iterator it = x->textures.begin();
-            u32 dropped = 0;
+            u32 dropped = 0, i, copyN = 0, copyKb = 0, oldN = 0, oldKb = 0;
+            for (i = 0; i < COPY_SLOTS; i++)
+            {
+                CopySlot *o = &x->copies[i];
+                u32 kb = o->texW * o->texH / 256;
+                if (!o->tex) continue;
+                copyN++;
+                copyKb += kb;
+                if (o->valid && (!o->drawn || (freeMb >= COPY_LOW_MB && !x->texFailed))) continue;
+                if (o->valid && cpu_frames(x) - o->usedVi <= (lowAge == 60 ? 600u : 120u)) continue;
+                retire(x, o->tex);
+                o->tex = NULL;
+                o->valid = 0;
+                oldN++;
+                oldKb += kb;
+            }
+            for (i = 0; i < POOL_SLOTS; i++)
+            {
+                if (!x->pool[i].tex || x->frame - x->pool[i].frame < 8) continue;
+                retire(x, x->pool[i].tex);
+                x->pool[i].tex = NULL;
+                x->garbageNow = 1;
+            }
+            if (oldN)
+            {
+                x->garbageNow = 1;
+                x->copyGen++;
+            }
+            if (oldN || x->lowMemPasses <= 8)
+                CX_INFO("[xgx] low memory (%u MB free): %u of %u EFB copies (%u of %u KB) dropped", freeMb, oldN, copyN, oldKb, copyKb);
             while (it != x->textures.end())
             {
                 if (x->frame - it->second.used > lowAge)
@@ -3391,6 +3718,10 @@ XbGx *xb_gx_create(CxSystem *sys, IDirect3DDevice9 *dev)
     x->dlcI = NULL;
     x->store = NULL;
     x->dummy = NULL;
+    x->dxtOn = x->texFailed = 0;
+    x->texFails = x->dxtMoved = 0;
+    x->hog = g_gxMemHog > 0 ? XPhysicalAlloc((SIZE_T)g_gxMemHog << 20, MAXULONG_PTR, 4096, PAGE_READWRITE) : NULL;
+    if (g_gxMemHog > 0) CX_INFO("[xgx] memhog: %d MB %s", g_gxMemHog, x->hog ? "taken" : "refused");
     x->xfbCounter = 0;
     x->lastXfb = XFB_SLOTS;
     x->holdXfb = 0;
@@ -3400,6 +3731,7 @@ XbGx *xb_gx_create(CxSystem *sys, IDirect3DDevice9 *dev)
     x->newFrame = 0;
     memset(x->copies, 0, sizeof(x->copies));
     memset(x->pre, 0, sizeof(x->pre));
+    memset(x->pool, 0, sizeof(x->pool));
     memset(x->rbTex, 0, sizeof(x->rbTex));
     memset(x->rbN, 0, sizeof(x->rbN));
     memset(x->rbStats, 0, sizeof(x->rbStats));
@@ -3552,9 +3884,12 @@ void xb_gx_free(XbGx *x)
         if (x->copies[i].tex) x->copies[i].tex->Release();
     for (i = 0; i < PRE_SLOTS; i++)
         if (x->pre[i].tex) x->pre[i].tex->Release();
+    for (i = 0; i < POOL_SLOTS; i++)
+        if (x->pool[i].tex) x->pool[i].tex->Release();
     for (i = 0; i <= XFB_SLOTS; i++)
         if (x->xfb[i].tex) x->xfb[i].tex->Release();
     if (x->dummy) x->dummy->Release();
+    if (x->hog) XPhysicalFree(x->hog);
     if (x->shotTex) x->shotTex->Release();
     for (i = 0; i < 2; i++)
         if (x->rbTex[i]) x->rbTex[i]->Release();

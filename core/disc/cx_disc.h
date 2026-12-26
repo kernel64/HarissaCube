@@ -29,5 +29,6 @@ extern u64 g_cxDiscHostTicks, g_cxDiscHostBytes, g_cxDiscHostCalls;
 
 int cx_disc_is_wii(const CxDisc *d);
 int cx_disc_read_wii(CxDisc *d, u64 partDataOffset, u64 offset, void *out, u32 len);
+int cx_disc_wii_no_hashes(const CxDisc *d);
 
 #endif

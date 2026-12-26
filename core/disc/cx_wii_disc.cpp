@@ -55,7 +55,7 @@ CxDisc *cx_wii_open_partition(CxDisc *d, const CxWiiPart *p)
     v->base = d;
     v->partData = p->dataOffset;
     v->format = cx_disc_format(d);
-    v->size = p->dataSize / 0x8000 * 0x7C00;
+    v->size = cx_disc_wii_no_hashes(d) ? p->dataSize : p->dataSize / 0x8000 * 0x7C00;
     v->file = NULL;
     return v;
 }

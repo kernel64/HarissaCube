@@ -4,6 +4,7 @@
 #include "cx_jit_internal.h"
 #include "cx_ppc_emit.h"
 #include "../system/cx_profile.h"
+#include "../cpu/cx_axfx.h"
 #include "../cpu/cx_div64.h"
 
 #include <stddef.h>
@@ -1788,7 +1789,7 @@ static void r1h_after(Gen *g, u32 op)
 
 enum { FPM_LFS, FPM_LFD, FPM_STFS, FPM_STFD, FPM_STFIW, FPM_PSQL, FPM_PSQST };
 
-static int fifo_ea(Gen *g, u32 ra, int indexed, u32 rbOrImm, u32 *ea)
+static int fifo_ea(Gen *g, u32 ra, int indexed, u32 rbOrImm, int update, u32 *ea)
 {
     u32 v;
     if (indexed || ra == 0 || !g->stdMap) return 0;
@@ -1797,7 +1798,8 @@ static int fifo_ea(Gen *g, u32 ra, int indexed, u32 rbOrImm, u32 *ea)
         CxPpcCode *c = &g->c;
         if (!g->j->fifoSpec) return 0;
         v = g->j->sys->cpu.gpr[ra];
-        if ((v & 0xFFFF) || (v + (u32)(s32)(s16)rbOrImm) - 0xCC008000u >= 0x400u) return 0;
+        if ((v & 0xFFFF) && !(update && !(rbOrImm & 0xFFFF) && v == 0xCC008000u)) return 0;
+        if ((v + (u32)(s32)(s16)rbOrImm) - 0xCC008000u >= 0x400u) return 0;
         ppc_li32u(c, 6, v);
         ppc_cmplw(c, 0, src_reg(g, ra), 6);
         add_slow_exit(g, ppc_bc_fwd(c, 4, 0, PPC_EQ));
@@ -2021,7 +2023,7 @@ static void emit_store(Gen *g, u32 rs, u32 ra, int indexed, u32 rbOrImm, int siz
     g->accRa = ra;
     CxPpcCode *c = &g->c;
     u32 first = g->nSlow, at, at2, fea;
-    if (fifo_ea(g, ra, indexed, rbOrImm, &fea))
+    if (fifo_ea(g, ra, indexed, rbOrImm, update, &fea))
     {
         emit_fifo_append(g, (u32)size, -1, 0, 0, src_reg(g, rs), 0, ra, update, fea);
         slow_regs(g, first, gbit(ra) | gbit(rs), update ? gbit(ra) : 0, 0, 0);
@@ -2621,7 +2623,7 @@ static void emit_fp_mem(Gen *g, int kind, u32 fd, u32 ra, int indexed, u32 rbOrI
     if (g->fm && !fmOk) hp = 0;
     imm = (s32)(s16)rbOrImm;
     alignCheck = !g->j->sys->cpu.fastFpu;
-    fifo = store && fifo_ea(g, ra, indexed, rbOrImm, &fea);
+    fifo = store && fifo_ea(g, ra, indexed, rbOrImm, update, &fea);
     if (fifo) hp = 0;
     sEa = g->fm && store && fastStore && !update && !indexed && ra != 0 && !hp && !fifo && !alignCheck &&
           g->j->shortStores && !ck(g) && (imm == 0 || (kind == FPM_PSQST && imm >= -32768 && imm <= 32760));
@@ -3580,6 +3582,26 @@ static int emit_fsel(Gen *g, u32 op, int paired)
     return 1;
 }
 
+static int pc_in(const u32 *set, u32 n, u32 pc);
+static int resv_open(Gen *g, u32 op)
+{
+    u32 a = (op >> 16) & 31, b = (op >> 11) & 31, k, wr = 0;
+    for (k = 1; k <= 5 && k <= g->insn; k++)
+    {
+        u32 w = g->words[g->insn - k], xo = (w >> 1) & 0x3FF;
+        if (g->joinsOn && (pc_in(g->joinFwd, g->nJoinFwd, g->pc - 4 * (k - 1)) || pc_in(g->joinBack, g->nJoinBack, g->pc - 4 * (k - 1)))) return 0;
+        if (g->segLen[g->nSeg - 1] < k) return 0;
+        if ((w >> 26) == 31 && xo == 20)
+            return ((w >> 16) & 31) == a && ((w >> 11) & 31) == b && !((wr | (1u << ((w >> 21) & 31))) & ((a ? 1u << a : 0u) | (1u << b)));
+        if ((w >> 26) == 31 && (xo == 266 || xo == 40)) wr |= 1u << ((w >> 21) & 31);
+        else if ((w >> 26) == 31 && (xo == 28 || xo == 60 || xo == 444 || xo == 316)) wr |= 1u << ((w >> 16) & 31);
+        else if ((w >> 26) == 14 || (w >> 26) == 15) wr |= 1u << ((w >> 21) & 31);
+        else if ((w >> 26) == 24) wr |= 1u << ((w >> 16) & 31);
+        else return 0;
+    }
+    return 0;
+}
+
 static int emit_native(Gen *g, u32 op)
 {
     CxPpcCode *c = &g->c;
@@ -4164,6 +4186,26 @@ static int emit_native(Gen *g, u32 op)
         emit_multiple(g, d, a, 0, st, nb);
         return 1;
     }
+    case 20:
+    {
+        u32 rb;
+        if (!g->j->resvNative) return 0;
+        rb = src_reg(g, b);
+        if (a) ppc_add(c, 11, src_reg(g, a), rb);
+        else ppc_mr(c, 11, rb);
+        ppc_li(c, 12, 1);
+        ppc_stw(c, 11, (s32)offsetof(CxGekko, reserveAddr), JR_CPU);
+        ppc_stw(c, 12, (s32)offsetof(CxGekko, reserve), JR_CPU);
+        emit_load(g, d, a, 1, b, 4, 0, 0);
+        return 1;
+    }
+    case 150:
+        if (!(op & 1) || !g->j->resvNative || !resv_open(g, op)) return 0;
+        emit_store(g, d, a, 1, b, 4, 0);
+        ppc_li(c, 5, 0);
+        ppc_stw(c, 5, (s32)offsetof(CxGekko, reserve), JR_CPU);
+        update_cr0(g, 5);
+        return 1;
     case 534: case 790:
     {
         u32 s;
@@ -4351,7 +4393,8 @@ static int can_follow(Gen *g, u32 target, int kind)
     if (g->insn + 8 >= CX_JIT_MAX_INSNS || (target & 3) || target == g->blockPc) return 0;
     if (g_cxCore2On && cx_core2_hook_kind(g->j, target)) return 0;
     if (g_cxSplitOn && cx_split_hook_kind(g->j, target)) return 0;
-    if (cx_gekko_translate(cpu, target, 0, 0, &ph) || !cx_bus_is_ram(ph) || (ph & CX_RAM_MASK) != ph) return 0;
+    if (g_cxDrawSpan[0] && (target == g_cxDrawSpan[0] || target == g_cxDrawSpan[3])) return 0;
+    if (cx_gekko_translate(cpu, target, 0, 0, &ph) || !cx_jit_code_ram(ph)) return 0;
     for (k = 0; k < g->nSeg; k++)
         if (ph >= g->segPhys[k] && ph < g->segPhys[k] + g->segLen[k] * 4 + (g->exactRet && k + 1 < g->nSeg ? 0 : 4)) return 0;
     if (kind == FOLLOW_CALL)
@@ -5976,6 +6019,58 @@ static int drawskip_match(const u8 *code, u32 pc)
     return 1;
 }
 
+static int drawhold_match(const u8 *code)
+{
+    u32 k;
+    for (k = 0; k < g_cxDrawHold[0]; k++)
+        if (cx_load_be32(code + 4 * k) != g_cxDrawHold[1 + k]) return 0;
+    CX_INFO("[jit] a picture built over several steps: its count found");
+    return 1;
+}
+
+static int drawprep_match(CxJit *j, const u8 *ram, u32 phys, u32 pc)
+{
+    u32 k, i;
+    for (i = 0; i < 5; i++)
+    {
+        const u32 *p = g_cxDrawPrep[i];
+        if (cx_load_be32(ram + phys) != p[1] || phys + 4 * p[0] > CX_RAM_SIZE) continue;
+        for (k = 1; k < p[0]; k++)
+        {
+            u32 w = cx_load_be32(ram + phys + 4 * k), e = p[1 + k];
+            if ((e & 0xFC000003u) == 0x48000001u) { w &= 0xFC000003u; e &= 0xFC000003u; }
+            if (w != e) break;
+        }
+        if (k < p[0]) continue;
+        if (j->prepAt[i] != pc) CX_INFO("[jit] what the draw call needs (%u of 5) is prepared at %08X", i + 1, pc);
+        j->prepAt[i] = pc;
+        return 1;
+    }
+    return 0;
+}
+
+static int drawfill_match(const u8 *ram, u32 phys, u32 pc)
+{
+    u32 k, i;
+    for (i = 0; i < 4 && g_cxDrawFill[i]; i++)
+    {
+        const u32 *p = g_cxDrawFill[i];
+        const u32 count = p[0] & 0xFFFFu;
+        if (cx_load_be32(ram + phys) != p[1] || phys + 4 * count > CX_RAM_SIZE) continue;
+        for (k = 1; k < count; k++)
+        {
+            u32 w = cx_load_be32(ram + phys + 4 * k), e = p[1 + k];
+            if ((e & 0xFC000003u) == 0x48000001u) { w &= 0xFC000003u; e &= 0xFC000003u; }
+            if (w != e) break;
+        }
+        if (k < count) continue;
+        if (g_cxDrawFillPc[i] != pc) CX_INFO("[jit] the draw call after %08X is not left out%s", pc, p[0] >> 16 ? " when it asks for a picture" : "");
+        g_cxDrawFillPc[i] = pc;
+        return 1;
+    }
+    return 0;
+}
+
 static int drawfn_match(const u8 *ram, u32 phys)
 {
     u32 k, n = g_cxDrawFn[0];
@@ -5983,11 +6078,12 @@ static int drawfn_match(const u8 *ram, u32 phys)
     for (k = 1; k < n; k++)
     {
         u32 w = cx_load_be32(ram + phys + 4 * k), e = g_cxDrawFn[1 + k];
-        if ((e & 0xFC000003u) == 0x48000001u) { w &= 0xFC000003u; e &= 0xFC000003u; }
+        if (g_cxDrawStep && ((e >> 26) == 15 || (e >> 26) == 14) && ((e >> 16) & 31) != 1) { w >>= 16; e >>= 16; }
+        else if ((e & 0xFC000003u) == 0x48000001u) { w &= 0xFC000003u; e &= 0xFC000003u; }
         else if ((e >> 26) >= 32 && ((e >> 16) & 31) == 13) { w >>= 16; e >>= 16; }
         if (w != e) return 0;
     }
-    CX_INFO("[jit] the game's draw call at %08X", 0x80000000u + phys);
+    CX_INFO("[jit] the game's %s at %08X", g_cxDrawStep ? "end of a step" : "draw call", 0x80000000u + phys);
     return 1;
 }
 
@@ -6109,7 +6205,10 @@ static int hle_words_match(const u8 *code, u32 pc, const u32 *w, u32 n)
     u32 k;
     if ((pc & 0xFFF) + n * 4 > 0x1000) return 0;
     for (k = 0; k < n; k++)
-        if (cx_load_be32(code + 4 * k) != w[k]) return 0;
+    {
+        u32 d = cx_load_be32(code + 4 * k) ^ w[k];
+        if (d && ((d & 0xFC000003u) || (w[k] & 0xFC000003u) != 0x48000001u)) return 0;
+    }
     return 1;
 }
 
@@ -7083,15 +7182,26 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
         u32 nw;
         const u32 *lw = cx_jit_loop_ggsquad_words(&nw);
         if (phys + nw * 4 <= CX_RAM_SIZE && cx_load_be32(ram + phys) == lw[0] && hle_words_match(ram + phys, pc, lw, nw))
+        {
+            cx_jit_ggsquad_at(pc, ram + phys);
             emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_loop_ggsquad);
+        }
+    }
+    if (final && j->hle && (j->hleMask & 134217728) && !j->secondary && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && g_cxWii)
+    {
+        int which = cx_jit_names_match(ram, phys);
+        if (which) emit_hle_c_ret(g, pc, (u64)(uintptr_t)(which == 1 ? cx_jit_hle_names_prefix : cx_jit_hle_names_list));
     }
     if (final && j->hle && (j->hleMask & 2097152) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && !g_cxWii &&
-        pc == 0x7F2EA7B0u)
+        phys >= 0x4C && phys + 16 <= CX_RAM_SIZE && cx_load_be32(ram + phys) == 0x81210008u && cx_load_be32(ram + phys + 4) == 0x80090000u)
     {
         u32 nw;
         const u32 *lw = cx_jit_loop_barnfind_words(0, &nw);
         if (phys >= 0x4C && phys - 0x4C + nw * 4 <= CX_RAM_SIZE && hle_words_match(ram + phys - 0x4C, pc - 0x4C, lw, nw))
+        {
+            cx_jit_barnfind_at(pc - 0x4C, ram + phys - 0x4C);
             emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_loop_barnfind);
+        }
     }
     if (final && j->hle && (j->hleMask & 1048576) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && !g_cxWii)
     {
@@ -7104,6 +7214,38 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
                 emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_loop_g8syuv);
                 break;
             }
+        lw = cx_jit_loop_criyuv3_words(&nw, &hd);
+        if (pc - 0x80000000u == phys && phys >= hd && phys - hd + nw * 4 <= CX_RAM_SIZE && cx_load_be32(ram + phys) == lw[hd / 4] &&
+            cx_jit_criyuv3_match(ram + phys - hd))
+            emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_loop_criyuv3);
+    }
+    if (final && j->hle && (j->hleMask & 8388608) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && !g_cxWii)
+    {
+        u32 nw;
+        const u32 *lw = cx_jit_criidct_words(&nw);
+        if (pc - 0x80000000u == phys && phys + nw * 4 <= CX_RAM_SIZE && cx_load_be32(ram + phys) == lw[0] && cx_jit_criidct_match(ram + phys, 1))
+            emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_criidct);
+    }
+    if (final && j->hle && (j->hleMask & 16777216) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && !g_cxWii &&
+        pc - 0x80000000u == phys && phys < CX_RAM_SIZE && cx_jit_vp6_match(ram + phys, (CX_RAM_SIZE - phys) / 4) >= 0)
+        emit_hle_c_ret(g, pc, (u64)(uintptr_t)cx_jit_hle_vp6);
+    if (final && j->hle && (j->hleMask & 33554432) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && g_cxWii &&
+        pc - 0x80000000u == phys && phys < CX_RAM_SIZE && cx_axfx_reverb_match(ram + phys, CX_RAM_SIZE - phys))
+    {
+        CX_INFO("[jit] the SDK's reverb at %08X runs natively", pc);
+        emit_hle_c_ret(g, pc, (u64)(uintptr_t)cx_jit_hle_axfx);
+    }
+    if (final && j->hle && (j->hleMask & 67108864) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && !g_cxWii &&
+        pc - 0x80000000u == phys && phys < CX_RAM_SIZE)
+    {
+        int whole, kind = cx_jit_taz_match(j, pc, &whole);
+        if (kind >= 0)
+        {
+            static u32 seen[16];
+            if (kind < 16 && seen[kind] != pc) CX_INFO("[jit] Taz: Wanted's routine %d at %08X runs natively", kind, pc), seen[kind] = pc;
+            if (whole) emit_hle_c_ret(g, pc, (u64)(uintptr_t)cx_jit_taz_fn(kind));
+            else emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_taz_fn(kind));
+        }
     }
     if (final && j->hle && (j->hleMask & 262144) && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && !g_cxWii)
     {
@@ -7138,12 +7280,24 @@ static int compile_pass(CxJit *j, CxJitBlock *b, Gen *g, u32 pc, u32 phys, int f
             }
         }
     }
-    if (final && j->hle && g_cxDrawSkip && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && !g_cxWii &&
+    if (final && j->hle && g_cxDrawSpan[0] && (pc == g_cxDrawSpan[0] || pc == g_cxDrawSpan[3]) && !j->secondary && !idleLen && !cacheLoop)
+        emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_drawskip);
+    if (final && j->hle && g_cxDrawSkip && !g_cxDrawSpan[0] && !idleLen && !cacheLoop && (j->sys->cpu.msr & CX_MSR_DR) && cx_jit_std_map(j) && !g_cxWii &&
         phys + 21 * 4 <= CX_RAM_SIZE && cx_load_be32(ram + phys + 12) == s_fpcDwHandler[3] && drawskip_match(ram + phys, pc))
         emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_drawskip);
+    if (final && j->hle && g_cxDrawHold && !j->secondary && !idleLen && !cacheLoop && phys + 4 * g_cxDrawHold[0] <= CX_RAM_SIZE &&
+        cx_load_be32(ram + phys) == g_cxDrawHold[1] && drawhold_match(ram + phys))
+        emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_drawhold);
+    if (final && j->hle && g_cxDrawPrep && !j->secondary && !idleLen && !cacheLoop && phys + 4 <= CX_RAM_SIZE && drawprep_match(j, ram, phys, pc))
+        emit_hle_c_ret(g, pc, (u64)(uintptr_t)cx_jit_hle_drawprep);
+    if (final && j->hle && g_cxDrawFill && !j->secondary && !idleLen && !cacheLoop && phys + 4 <= CX_RAM_SIZE && drawfill_match(ram, phys, pc))
+        emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_drawfill);
     if (final && j->hle && (g_cxDrawFn || g_cxDrawFnPc) && !j->secondary && !idleLen && !cacheLoop && phys + 4 <= CX_RAM_SIZE &&
-        (g_cxDrawFnPc ? pc == g_cxDrawFnPc : drawfn_match(ram, phys)))
-        emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_drawskip);
+        (g_cxDrawFnPc ? pc == g_cxDrawFnPc : drawfn_match(ram, phys)) && (j->drawFnAt = pc) != 0)
+        emit_hle_c(g, pc, (u64)(uintptr_t)(g_cxDrawStep && !g_cxDrawFnPc ? cx_jit_hle_stepwait : cx_jit_hle_drawskip));
+    if (final && j->hle && g_cxDrawFn && g_cxDrawStep && !g_cxDrawFnPc && !j->secondary && !idleLen && !cacheLoop && phys >= 0x3000 + g_cxDrawStep &&
+        phys + 4 <= CX_RAM_SIZE && drawfn_match(ram, phys - g_cxDrawStep))
+        emit_hle_c(g, pc, (u64)(uintptr_t)cx_jit_hle_stepskip);
     if (final && g_cxCore2On && !idleLen && !cacheLoop)
     {
         int kind = cx_core2_hook_kind(j, pc);

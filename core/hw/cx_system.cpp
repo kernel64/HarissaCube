@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "../system/cx_hle_thp.h"
 #include "../system/cx_profile.h"
+#include "../system/cx_region.h"
 #include "../system/cx_split.h"
 #include "cx_hw.h"
 
@@ -323,6 +324,11 @@ static void apply_profile(CxSystem *s, u32 rev)
                 db & CX_DOLPHIN_MMU ? " MMU" : "", db & CX_DOLPHIN_DSP_LLE ? " DSP low level" : "",
                 db & CX_DOLPHIN_SINGLE_CORE ? " single core" : "", db & CX_DOLPHIN_FP_EXACT ? " exact FP" : "");
     g_cxDolphinFlags = db;
+    {
+        char lines[160];
+        cx_game_profile_lines(s->gameId, lines, sizeof(lines));
+        CX_INFO("[profile] %.6s: %s", s->gameId, lines);
+    }
     g_cxFprf = cx_game_profile(s->gameId)->fprf || (db & CX_DOLPHIN_FPRF);
     g_cxBboxEnable = g_cxBboxForce >= 0 ? g_cxBboxForce : cx_game_profile(s->gameId)->bbox || (db & CX_DOLPHIN_BBOX);
     g_cxTexQuickFull = g_cxTexQuickFullForce >= 0 ? (u32)g_cxTexQuickFullForce << 10 : (u32)cx_game_profile(s->gameId)->texFullKb << 10;
@@ -333,7 +339,13 @@ static void apply_profile(CxSystem *s, u32 rev)
     g_cxSearchNone = g_cxSearchNoneForce >= 0 ? g_cxSearchNoneForce : cx_game_profile(s->gameId)->searchNone;
     g_cxDrawSkip = cx_game_profile(s->gameId)->drawSkip;
     g_cxDrawFn = cx_game_profile(s->gameId)->drawFn;
+    g_cxDrawStep = (u32)cx_game_profile(s->gameId)->drawStep;
+    g_cxDrawHold = cx_game_profile(s->gameId)->drawHold;
+    g_cxDrawFill = cx_game_profile(s->gameId)->drawFill;
+    memset(g_cxDrawFillPc, 0, sizeof(g_cxDrawFillPc));
+    g_cxDrawPrep = cx_game_profile(s->gameId)->drawPrep;
     g_cxFrameSkip = 0;
+    g_cxSkipLate = g_cxSkipMax = g_cxSkipGap = 0;
     g_cxWaitLoops = g_cxWaitLoopForce == 0 ? NULL : cx_game_profile(s->gameId)->wait;
     g_cxGpuLatencyGame = g_cxGpuLatencyForce ? 0 : (u32)cx_game_profile(s->gameId)->gpuLatency;
     g_cxPatches = g_cxPatchesOff ? NULL : cx_game_profile(s->gameId)->patches;
@@ -361,6 +373,7 @@ int cx_system_boot_disc(CxSystem *s, CxDisc *disc)
         if (!r)
         {
             apply_profile(s, s->bus.ram[7]);
+            cx_region_boot(s);
             cx_thp_find(s);
             if (g_cxThpPc) CX_INFO("[boot] THPVideoDecode at %08X: movies decoded natively", g_cxThpPc);
         }
@@ -458,6 +471,7 @@ int cx_system_boot_disc(CxSystem *s, CxDisc *disc)
     if (cx_system_run_function(s, close)) return -1;
     c->pc = c->npc = c->gpr[3];
     CX_INFO("[boot] game entry %08X, %llu cycles in the apploader", c->pc, (unsigned long long)c->cycles);
+    cx_region_boot(s);
     cx_thp_find(s);
     if (g_cxThpPc) CX_INFO("[boot] THPVideoDecode at %08X: movies decoded natively", g_cxThpPc);
     return 0;

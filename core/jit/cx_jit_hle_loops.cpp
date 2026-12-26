@@ -1051,13 +1051,35 @@ const u32 *cx_jit_loop_mhskin_words(u32 *count)
     return s_mhSkin;
 }
 
-static int mh_code_is(CxJit *j, u32 ea, const u32 *w, u32 n)
+static CX_INLINE int code_words(const u8 *code, const u32 *w, u32 n)
 {
     u32 k;
-    if (ea - 0x80000000u > (u32)CX_RAM_SIZE - 4 * n) return 0;
     for (k = 0; k < n; k++)
-        if (cx_load_be32(j->sys->bus.ram + (ea - 0x80000000u) + 4 * k) != w[k]) return 0;
+    {
+        u32 d = cx_load_be32(code + 4 * k) ^ w[k];
+        if (d && ((d & 0xFC000003u) || (w[k] & 0xFC000003u) != 0x48000001u)) return 0;
+    }
     return 1;
+}
+
+static CX_INLINE u32 bl_target(const u8 *code, u32 pc)
+{
+    return pc + (u32)((s32)((cx_load_be32(code) & 0x03FFFFFCu) << 6) >> 6);
+}
+
+static int mh_code_is(CxJit *j, u32 ea, const u32 *w, u32 n)
+{
+    return ea - 0x80000000u <= (u32)CX_RAM_SIZE - 4 * n && code_words(j->sys->bus.ram + (ea - 0x80000000u), w, n);
+}
+
+static int mh_calls_ok(CxJit *j, u32 pc)
+{
+    static const u8 call[6] = { 22, 29, 81, 89, 35, 96 };
+    const u8 *code = j->sys->bus.ram + (pc - 0x80000000u);
+    u32 xform = bl_target(code + 4 * 22, pc + 4 * 22), normal = bl_target(code + 4 * 35, pc + 4 * 35), k;
+    for (k = 1; k < 6; k++)
+        if (bl_target(code + 4 * call[k], pc + 4 * call[k]) != (k < 4 ? xform : normal)) return 0;
+    return mh_code_is(j, xform, s_mhXform, 37) && mh_code_is(j, normal, s_mhNormal, 31);
 }
 
 int cx_jit_hle_loop_mhskin(CxJit *j, u32 pc, u32 index)
@@ -1075,8 +1097,8 @@ int cx_jit_hle_loop_mhskin(CxJit *j, u32 pc, u32 index)
     u32 recEnd[CHUNK];
     u64 cyc = 0;
     j->curIndex = index;
-    if (!j->mhKernel || !(c->msr & CX_MSR_FP) || !mh_code_is(j, pc, s_mhSkin, 133) || !mh_code_is(j, 0x800EF258u, s_mhXform, 37) ||
-        !mh_code_is(j, 0x800EF130u, s_mhNormal, 31) || !g4q_r32(j, r28 + 8, &count) || !g4q_r32(j, r28 + 0x14, &offs))
+    if (!j->mhKernel || !(c->msr & CX_MSR_FP) || !mh_code_is(j, pc, s_mhSkin, 133) || !mh_calls_ok(j, pc) ||
+        !g4q_r32(j, r28 + 8, &count) || !g4q_r32(j, r28 + 0x14, &offs))
     {
         j->stats.nativeLoopRefused++;
         return 0;
@@ -1190,6 +1212,7 @@ static const u32 s_ggsQuad[68] = {
     0xB01B0008u, 0xB01B0004u, 0xA01D000Eu, 0xB01B0006u, 0xB01B0002u, 0xA01D0006u, 0x3BBD0010u, 0xB01B000Eu,
     0xB01B000Au, 0x3B7B0010u, 0x2C1C0000u, 0x4082FEF4u,
 };
+static u32 s_ggsCall;
 static const u32 s_ggsMultVec[21] = {
     0xE0040000u, 0xE0430000u, 0xE0248008u, 0x10820032u, 0xE0630008u, 0x10A3207Au, 0xE1030010u, 0x10C52994u,
     0xE1230018u, 0x11480032u, 0xF0C58000u, 0x1169507Au, 0xE0430020u, 0x118B5B14u, 0xE0630028u, 0x10820032u,
@@ -1202,6 +1225,8 @@ const u32 *cx_jit_loop_ggsquad_words(u32 *count)
     return s_ggsQuad;
 }
 
+void cx_jit_ggsquad_at(u32 pc, const u8 *code) { s_ggsCall = bl_target(code + 12, pc + 12); }
+
 int cx_jit_hle_loop_ggsquad(CxJit *j, u32 pc, u32 index)
 {
     enum { CHUNK = 64 };
@@ -1213,7 +1238,7 @@ int cx_jit_hle_loop_ggsquad(CxJit *j, u32 pc, u32 index)
     (void)pc;
     j->curIndex = index;
     if (!j->ggsKernel || !(c->msr & CX_MSR_FP) || c->spr[CX_SPR_GQR0] != 0 || (c->spr[CX_SPR_HID2] & 0xA0000000u) != 0xA0000000u ||
-        c->gpr[25] != 0x43300000u || c->ps0[31] != 0x4330000080000000ull || !mh_code_is(j, 0x8002591Cu, s_ggsMultVec, 21) ||
+        c->gpr[25] != 0x43300000u || c->ps0[31] != 0x4330000080000000ull || !mh_code_is(j, s_ggsCall, s_ggsMultVec, 21) ||
         !(mp = g4q_at(j, r31, 0x30, 0)))
     {
         j->stats.nativeLoopRefused++;
@@ -1380,7 +1405,7 @@ static const u32 s_criYuv2[312] = {
 
 typedef struct { const u32 *w; u32 n, head, check, offY, offUV, offD, yTab, reloc; } CriYuvLayout;
 static const CriYuvLayout s_criYuv[2] = {
-    { s_g8sYuv, 322, 0x12C, 0x48C, 0x14, 0x18, 0x1C, 0x101C, 0 },
+    { s_g8sYuv, 322, 0x12C, 0x48C, 0x14, 0x18, 0x1C, 0x101C, (1u << 24) | (1u << 25) | (1u << 26) | (1u << 27) },
     { s_criYuv2, 312, 0x110, 0x470, 0x10, 0x14, 0x18, 0x1000, (1u << 25) | (1u << 26) | (1u << 27) | (1u << 29) },
 };
 
@@ -1550,6 +1575,517 @@ int cx_jit_hle_loop_g8syuv(CxJit *j, u32 pc, u32 index)
     return 1;
 }
 
+static const u32 s_criYuv3[370] = {
+    0x9421FEB0u, 0xDBE10140u, 0xF3E10148u, 0xDBC10130u, 0xF3C10138u, 0xDBA10120u, 0xF3A10128u, 0xDB810110u,
+    0xF3810118u, 0xDB610100u, 0xF3610108u, 0xDB4100F0u, 0xF34100F8u, 0xDB2100E0u, 0xF32100E8u, 0xDB0100D0u,
+    0xF30100D8u, 0xDAE100C0u, 0xF2E100C8u, 0xDAC100B0u, 0xF2C100B8u, 0xDAA100A0u, 0xF2A100A8u, 0xDA810090u,
+    0xF2810098u, 0xDA610080u, 0xF2610088u, 0xDA410070u, 0xF2410078u, 0xBDE1002Cu, 0x39851000u, 0x3BE52000u,
+    0x7C14E2A6u, 0x38E00004u, 0x3CC08038u, 0x64E70004u, 0x90060860u, 0x7CF4E3A6u, 0x8203000Cu, 0x80E40008u,
+    0x38000000u, 0x7E081670u, 0x80C4000Cu, 0x82240000u, 0x7C880194u, 0x9081000Cu, 0x7CE41670u, 0x7C840194u,
+    0x81E30010u, 0x90810008u, 0x7C903050u, 0x7C841670u, 0x38E00000u, 0x7D240194u, 0x81430004u, 0x81630008u,
+    0x5608F0BEu, 0x80C30000u, 0x7E238B78u, 0x90E10010u, 0x55EFF87Eu, 0x38910020u, 0x55292036u, 0x1CE8000Cu,
+    0x551A103Au, 0x551B1838u, 0x90E10018u, 0x55E7083Cu, 0x90E10014u, 0x55E7103Au, 0x90E1001Cu, 0x5527103Au,
+    0x90E10020u, 0x4800040Cu, 0x81210014u, 0x7D475378u, 0x7D685B78u, 0x7FA95A14u, 0x7FC95214u, 0x8121000Cu,
+    0x7D2903A6u, 0x2C090000u, 0x408103BCu, 0x82060000u, 0xA1270000u, 0xA2C80000u, 0x7C0307ECu, 0x7C0407ECu,
+    0x5613A536u, 0x56192536u, 0x56D1E536u, 0x7E3F8A14u, 0x560F6536u, 0x5615E536u, 0x7E057A14u, 0x7E859A14u,
+    0x56D62536u, 0x7EFFB214u, 0x5532E536u, 0x7E4C9214u, 0x55362536u, 0x7F0CB214u, 0x7F85CA14u, 0x7EC5AA14u,
+    0xC0D00004u, 0xC0F40004u, 0xC1910004u, 0x10263CE0u, 0xC152000Cu, 0xC3F10008u, 0xC3D20008u, 0xC1160004u,
+    0x1361602Au, 0xC13C0004u, 0x13FFF02Au, 0x7C057C2Eu, 0x12E1502Au, 0xC3B70008u, 0xC3980008u, 0x1321F82Au,
+    0x10484CE0u, 0xC1B70004u, 0x13BDE02Au, 0xC178000Cu, 0x1279BC20u, 0x7C659C2Eu, 0x12A0DCA0u, 0x7C85AC2Eu,
+    0x1342682Au, 0x7CA5CC2Eu, 0x12C2582Au, 0x1302E82Au, 0x1284D4A0u, 0x1363DCE0u, 0x1258B420u, 0x1345D4E0u,
+    0x12F9BCE0u, 0x12D8B4E0u, 0xF2A34000u, 0xF3634002u, 0xF2834004u, 0xF3434006u, 0xF2644000u, 0xF2E44002u,
+    0xF2444004u, 0xF2C44006u, 0x552FC63Eu, 0xC3F10008u, 0x7E06D02Eu, 0x56116536u, 0x7D258A14u, 0x7C058C2Eu,
+    0xC0C90004u, 0x5609863Eu, 0x55322036u, 0x55F32036u, 0x7D259214u, 0x5611E536u, 0xC0E90004u, 0x560F2536u,
+    0x7E6C9A14u, 0x7E058A14u, 0x10263CE0u, 0x7D257A14u, 0xC3D30008u, 0xC3B70008u, 0x13FFF02Au, 0xC1100004u,
+    0xC1290004u, 0x1361602Au, 0x13BDE02Au, 0x7C65942Eu, 0x10484CE0u, 0x7C858C2Eu, 0x12A0DCA0u, 0x7CA57C2Eu,
+    0x1321F82Au, 0x1342682Au, 0x12E1502Au, 0x1302E82Au, 0x12C2582Au, 0x1284D4A0u, 0x1279BC20u, 0x1258B420u,
+    0x1363DCE0u, 0x1345D4E0u, 0x12F9BCE0u, 0x12D8B4E0u, 0xF2A34008u, 0xF363400Au, 0xF283400Cu, 0xF343400Eu,
+    0xF2644008u, 0xF2E4400Au, 0xF244400Cu, 0xF2C4400Eu, 0x7CC6DA14u, 0x82060000u, 0xA13E0000u, 0x56186536u,
+    0x5614A536u, 0xA2DD0000u, 0x5612E536u, 0x552FE536u, 0x7EE5C214u, 0x7EAC7A14u, 0x56D1E536u, 0x7F9F8A14u,
+    0x7E65A214u, 0x7E259214u, 0xC0D70004u, 0x7C05C42Eu, 0x552F063Eu, 0xC19C0004u, 0x56D7063Eu, 0xC155000Cu,
+    0xC3FC0008u, 0xC3D50008u, 0xC0F30004u, 0x7C65A42Eu, 0xC1110004u, 0x7C85942Eu, 0x56F12036u, 0x10263CE0u,
+    0x7E5F8A14u, 0x56102536u, 0x55F12036u, 0x13FFF02Au, 0x7E2C8A14u, 0x7DE58214u, 0xC3B20008u, 0xC12F0004u,
+    0x1361602Au, 0xC3910008u, 0x1321F82Au, 0x10484CE0u, 0xC1B20004u, 0x13BDE02Au, 0xC171000Cu, 0x12A0DCA0u,
+    0x1342682Au, 0x12E1502Au, 0x7CA5842Eu, 0x1302E82Au, 0x12C2582Au, 0x1284D4A0u, 0x1279BC20u, 0x1258B420u,
+    0x1363DCE0u, 0x1345D4E0u, 0x12F9BCE0u, 0x12D8B4E0u, 0xF2A34010u, 0xF3634012u, 0xF2834014u, 0xF3434016u,
+    0xF2644010u, 0xF2E44012u, 0xF2444014u, 0xF2C44016u, 0x56CF2536u, 0x7E5F7A14u, 0x55292536u, 0x7E06D02Eu,
+    0x7E2C4A14u, 0xC3FC0008u, 0x56176536u, 0x5615A536u, 0x560F2536u, 0x5613E536u, 0x7EC5BA14u, 0x7E85AA14u,
+    0x7E059A14u, 0x7D257A14u, 0xC0D60004u, 0x13FFF02Au, 0xC0F40004u, 0xC1100004u, 0x10263CE0u, 0xC1290004u,
+    0xC3B20008u, 0xC3910008u, 0x10484CE0u, 0xC1B20004u, 0x13BDE02Au, 0xC171000Cu, 0x1361602Au, 0x7C05BC2Eu,
+    0x7C65AC2Eu, 0x1342682Au, 0x12A0DCA0u, 0x7C859C2Eu, 0x1321F82Au, 0x7CA57C2Eu, 0x12E1502Au, 0x1284D4A0u,
+    0x1302E82Au, 0x12C2582Au, 0x1279BC20u, 0x1363DCE0u, 0x1258B420u, 0x1345D4E0u, 0x12F9BCE0u, 0x12D8B4E0u,
+    0xF2A34018u, 0xF363401Au, 0xF283401Cu, 0xF343401Eu, 0xF2644018u, 0xF2E4401Au, 0xF244401Cu, 0xF2C4401Eu,
+    0x38C60004u, 0x38840040u, 0x7CDB3050u, 0x38E70002u, 0x3BDE0002u, 0x39080002u, 0x3BBD0002u, 0x38630040u,
+    0x4200FC4Cu, 0x80E10018u, 0x7CC63A14u, 0x80E1001Cu, 0x7D4A3A14u, 0x7D6B3A14u, 0x80E10020u, 0x7C633A14u,
+    0x7C843A14u, 0x80E10010u, 0x38E70001u, 0x90E10010u, 0x81010010u, 0x80E10008u, 0x7C083800u, 0x4180FBECu,
+    0x3C608038u, 0x80030860u, 0x7C14E3A6u, 0xE3E10148u, 0xCBE10140u, 0xE3C10138u, 0xCBC10130u, 0xE3A10128u,
+    0xCBA10120u, 0xE3810118u, 0xCB810110u, 0xE3610108u, 0xCB610100u, 0xE34100F8u, 0xCB4100F0u, 0xE32100E8u,
+    0xCB2100E0u, 0xE30100D8u, 0xCB0100D0u, 0xE2E100C8u, 0xCAE100C0u, 0xE2C100B8u, 0xCAC100B0u, 0xE2A100A8u,
+    0xCAA100A0u, 0xE2810098u, 0xCA810090u, 0xE2610088u, 0xCA610080u, 0xE2410078u, 0xCA410070u, 0xB9E1002Cu,
+    0x38210150u, 0x4E800020u,
+};
+enum { CRI3_HEAD = 0x128, CRI3_CHECK = 0x530 };
+
+int cx_jit_criyuv3_match(const u8 *code)
+{
+    u32 k;
+    for (k = 0; k < sizeof(s_criYuv3) / sizeof(s_criYuv3[0]); k++)
+    {
+        u32 m = (k == 34 || k == 36 || k == 336 || k == 337) ? 0xFFFF0000u : 0xFFFFFFFFu;
+        if ((cx_load_be32(code + 4 * k) ^ s_criYuv3[k]) & m) return 0;
+    }
+    return 1;
+}
+
+const u32 *cx_jit_loop_criyuv3_words(u32 *count, u32 *head)
+{
+    *count = (u32)(sizeof(s_criYuv3) / sizeof(s_criYuv3[0]));
+    *head = CRI3_HEAD;
+    return s_criYuv3;
+}
+
+u64 g_cxJitMovieRows;
+
+int cx_jit_hle_loop_criyuv3(CxJit *j, u32 pc, u32 index)
+{
+    enum { CHUNK = 32 };
+    static CX_ALIGN(16) float s_buf[CHUNK * 64];
+    CxGekko *c = &j->sys->cpu;
+    u8 *ram = j->sys->bus.ram;
+    u32 sp = c->gpr[1], TAB = c->gpr[5], ystr, uvs, i, k, m, q, row, rows, cols, yAdv, uvAdv, dAdv, done;
+    u32 y0, u0, v0, d0;
+    const u8 *tb;
+    j->curIndex = index;
+    if (pc - CRI3_HEAD - 0x80000000u > (u32)CX_RAM_SIZE - 4 * (u32)(sizeof(s_criYuv3) / sizeof(s_criYuv3[0])) ||
+        !cx_jit_criyuv3_match(ram + (pc - CRI3_HEAD - 0x80000000u)) ||
+        !(c->msr & CX_MSR_FP) || (c->spr[CX_SPR_HID2] & 0xA0000000u) != 0xA0000000u || c->spr[CX_SPR_GQR0 + 4] != 0x00040004u ||
+        (TAB & 3) || !loop_range(j, sp, 0x24, 1) || !loop_range(j, TAB, 0x3000, 0))
+    {
+        j->stats.nativeLoopRefused++;
+        return 0;
+    }
+    rows = cx_load_be32(ram + (sp + 0x08 - 0x80000000u));
+    cols = cx_load_be32(ram + (sp + 0x0C - 0x80000000u));
+    row = cx_load_be32(ram + (sp + 0x10 - 0x80000000u));
+    uvs = cx_load_be32(ram + (sp + 0x14 - 0x80000000u));
+    yAdv = cx_load_be32(ram + (sp + 0x18 - 0x80000000u));
+    uvAdv = cx_load_be32(ram + (sp + 0x1C - 0x80000000u));
+    dAdv = cx_load_be32(ram + (sp + 0x20 - 0x80000000u));
+    ystr = c->gpr[26];
+    y0 = c->gpr[6];
+    u0 = c->gpr[10];
+    v0 = c->gpr[11];
+    d0 = c->gpr[3];
+    if (c->gpr[12] != TAB + 0x1000 || c->gpr[31] != TAB + 0x2000 || c->gpr[27] != 2 * ystr || c->gpr[4] != d0 + 0x20 ||
+        (s32)row < 0 || (s32)row >= (s32)rows || (s32)cols <= 0 || cols > 0x4000 || rows > 0x4000 ||
+        ystr > 0x10000 || uvs > 0x10000 || yAdv > 0x40000 || uvAdv > 0x40000 || dAdv > 0x100000 || (d0 & 31))
+    {
+        j->stats.nativeLoopRefused++;
+        return 0;
+    }
+    tb = ram + (TAB - 0x80000000u);
+    for (done = 0; row + done < rows;)
+    {
+        const u8 *yrow, *urow, *vrow;
+        u8 *orow;
+        if (!loop_range(j, y0, 3 * ystr + 4 * cols, 0) || !loop_range(j, u0, uvs + 2 * cols, 0) || !loop_range(j, v0, uvs + 2 * cols, 0) ||
+            !loop_range(j, d0, 64 * cols, 1))
+            break;
+        yrow = ram + (y0 - 0x80000000u);
+        urow = ram + (u0 - 0x80000000u);
+        vrow = ram + (v0 - 0x80000000u);
+        orow = ram + (d0 - 0x80000000u);
+        for (i = 0; i < cols;)
+        {
+            u32 n = cols - i < CHUNK ? cols - i : CHUNK;
+            for (m = 0; m < n; m++)
+            {
+                float *o = s_buf + 64 * m;
+                for (k = 0; k < 4; k += 2)
+                {
+                    const u8 *ub = urow + (k >> 1) * uvs + 2 * (i + m), *vb = vrow + (k >> 1) * uvs + 2 * (i + m);
+                    const u8 *tu0 = tb + 0x1000 + 16 * ub[0], *tu1 = tb + 0x1000 + 16 * ub[1];
+                    const u8 *tv0 = tb + 0x2000 + 16 * vb[0], *tv1 = tb + 0x2000 + 16 * vb[1];
+                    float r0 = g4q_lf(tv0 + 4), g0 = g4q_lf(tv0 + 8) + g4q_lf(tu0 + 8), b0 = g4q_lf(tu0 + 12);
+                    float r1 = g4q_lf(tv1 + 4), g1 = g4q_lf(tv1 + 8) + g4q_lf(tu1 + 8), b1 = g4q_lf(tu1 + 12);
+                    u32 kk;
+                    for (kk = k; kk < k + 2; kk++)
+                    {
+                        const u8 *yb = yrow + kk * ystr + 4 * (i + m);
+                        const u8 *t0 = tb + 16 * yb[0], *t1 = tb + 16 * yb[1], *t2 = tb + 16 * yb[2], *t3 = tb + 16 * yb[3];
+                        float ya = g4q_lf(t0 + 4), yb1 = g4q_lf(t1 + 4), yc = g4q_lf(t2 + 4), yd = g4q_lf(t3 + 4);
+                        float *oa = o + 8 * kk, *og = o + 32 + 8 * kk;
+                        oa[0] = g4q_lf(t0);
+                        oa[1] = ya + r0;
+                        oa[2] = g4q_lf(t1);
+                        oa[3] = yb1 + r0;
+                        oa[4] = g4q_lf(t2);
+                        oa[5] = yc + r1;
+                        oa[6] = g4q_lf(t3);
+                        oa[7] = yd + r1;
+                        og[0] = ya + g0;
+                        og[1] = ya + b0;
+                        og[2] = yb1 + g0;
+                        og[3] = yb1 + b0;
+                        og[4] = yc + g1;
+                        og[5] = yc + b1;
+                        og[6] = yd + g1;
+                        og[7] = yd + b1;
+                    }
+                }
+            }
+            {
+                u8 *out = orow + 64 * i;
+#if defined(_XBOX)
+                for (q = 0; q < 64 * n; q += 16)
+                {
+                    __vector4 v0v = __vctuxs(__lvx(s_buf + q, 0), 0), v1 = __vctuxs(__lvx(s_buf + q + 4, 0), 0);
+                    __vector4 v2 = __vctuxs(__lvx(s_buf + q + 8, 0), 0), v3 = __vctuxs(__lvx(s_buf + q + 12, 0), 0);
+                    __stvx(__vpkuhus(__vpkuwus(v0v, v1), __vpkuwus(v2, v3)), out + q, 0);
+                }
+#else
+                for (q = 0; q < 64 * n; q++) out[q] = g8s_q(s_buf[q]);
+#endif
+                cx_bus_mark(&j->sys->bus, (u32)(out - ram), 64 * n);
+            }
+            i += n;
+        }
+        y0 += 4 * cols + yAdv;
+        u0 += uvAdv;
+        v0 += uvAdv;
+        d0 += 64 * cols + dAdv;
+        done++;
+        c->cycles += (done > 1 ? 4 : 0) + 20 + 238 * (u64)cols;
+        if (c->cycles >= c->sched.next) break;
+    }
+    if (!done)
+    {
+        j->stats.nativeLoopRefused++;
+        return 0;
+    }
+    cx_store_be32(ram + (sp + 0x10 - 0x80000000u), row + done);
+    c->gpr[6] = y0;
+    c->gpr[10] = u0;
+    c->gpr[11] = v0;
+    c->gpr[3] = d0;
+    c->gpr[4] = d0 + 0x20;
+    c->ctr = 0;
+    c->pc = c->npc = pc - CRI3_HEAD + CRI3_CHECK;
+    g_cxJitMovieRows += done;
+    j->stats.nativeLoops++;
+    j->stats.nativeLoopIters += (u64)done * cols;
+    return 1;
+}
+
+static const u32 s_criIdct[226] = {
+    0x9421FFD0u, 0xDBE10020u, 0xF3E10028u, 0x93E1001Cu, 0x3CA08029u, 0x38000006u, 0x38A57480u, 0x81030048u,
+    0x7CA72B78u, 0xE4270000u, 0xE4470008u, 0xE4670008u, 0xE4870008u, 0xE4A70008u, 0xE4C70008u, 0x80C3002Cu,
+    0x80E30030u, 0x7C0903A6u, 0x2C040000u, 0x40800314u, 0x88030000u, 0x7C000775u, 0x408200E0u, 0x3CA08022u,
+    0xC0E60000u, 0xC805A028u, 0x81270000u, 0xFC070040u, 0x40800024u, 0x3CA08022u, 0xC005A020u, 0xEC070028u,
+    0xFC00001Eu, 0xD8010008u, 0x8001000Cu, 0x7C000734u, 0x48000020u, 0x3CA08022u, 0xC005A020u, 0xEC00382Au,
+    0xFC00001Eu, 0xD8010010u, 0x80010014u, 0x7C000734u, 0x5000801Eu, 0x9009007Cu, 0x90090078u, 0x90090074u,
+    0x90090070u, 0x9009006Cu, 0x90090068u, 0x90090064u, 0x90090060u, 0x9009005Cu, 0x90090058u, 0x90090054u,
+    0x90090050u, 0x9009004Cu, 0x90090048u, 0x90090044u, 0x90090040u, 0x9009003Cu, 0x90090038u, 0x90090034u,
+    0x90090030u, 0x9009002Cu, 0x90090028u, 0x90090024u, 0x90090020u, 0x9009001Cu, 0x90090018u, 0x90090014u,
+    0x90090010u, 0x9009000Cu, 0x90090008u, 0x90090004u, 0x90090000u, 0x4800022Cu, 0x81270000u, 0x38A6FFF8u,
+    0x3BE8FFF8u, 0x38000004u, 0xE4050008u, 0xE4E50008u, 0xE5050008u, 0xE5250008u, 0xE5450008u, 0xE5650008u,
+    0xE5850008u, 0xE5A50008u, 0x13E86028u, 0x1188602Au, 0x11005028u, 0x13FF0072u, 0x1140502Au, 0x13FF6028u,
+    0x100A6028u, 0x118A602Au, 0x1148F828u, 0x13E8F82Au, 0x110B4828u, 0x112B482Au, 0x11676828u, 0x11A7682Au,
+    0x10ED4828u, 0x112D482Au, 0x11A85828u, 0x116B00F2u, 0x110800B2u, 0x11AD0132u, 0x10E70072u, 0x116B6828u,
+    0x11086828u, 0x11AC4828u, 0x116B4828u, 0x112C482Au, 0x10E75828u, 0x119F5828u, 0x117F582Au, 0x11083828u,
+    0x13E04028u, 0x1100402Au, 0x100A3828u, 0x10EA382Au, 0x11495C20u, 0xF55F0008u, 0x11474420u, 0xF55F0008u,
+    0x115F0420u, 0xF55F0008u, 0x114C6C20u, 0xF55F0008u, 0x11495CE0u, 0xF55F0008u, 0x114744E0u, 0xF55F0008u,
+    0x115F04E0u, 0xF55F0008u, 0x114C6CE0u, 0x3400FFFFu, 0xF55F0008u, 0x4181FF14u, 0x7D3F4B78u, 0x7D054378u,
+    0x38000004u, 0xE4050000u, 0xE5650020u, 0xE5850020u, 0xE5250020u, 0xE7E50020u, 0xE5050020u, 0xE5A50020u,
+    0xE4E50020u, 0x114C6828u, 0x11AC682Au, 0x1180F828u, 0x114A0072u, 0x13E0F82Au, 0x114A6828u, 0x101F6828u,
+    0x11BF682Au, 0x13EC5028u, 0x114C502Au, 0x11884828u, 0x1128482Au, 0x110B3828u, 0x10EB382Au, 0x11674828u,
+    0x1127482Au, 0x10EC4028u, 0x110800F2u, 0x118C00B2u, 0x10E70132u, 0x116B0072u, 0x11083828u, 0x118C3828u,
+    0x10ED4828u, 0x11084828u, 0x112D482Au, 0x116B4028u, 0x11AA4028u, 0x110A402Au, 0x118C5828u, 0x11406028u,
+    0x1180602Au, 0x101F5828u, 0x117F582Au, 0x13E9316Eu, 0x1129F82Au, 0x13E8316Eu, 0x1108F82Au, 0x13EB316Eu,
+    0x116BF82Au, 0xF53F7000u, 0x13EC316Eu, 0x118CF82Au, 0xF51F7010u, 0x13EA316Eu, 0xF57F7010u, 0x114AF82Au,
+    0xF59F7010u, 0x13E0316Eu, 0x1000F82Au, 0x13ED316Eu, 0xF55F7010u, 0x11ADF82Au, 0xF41F7010u, 0x13E7316Eu,
+    0xF5BF7010u, 0x10E7F82Au, 0x3400FFFFu, 0xF4FF7010u, 0x40810010u, 0x38A5FF28u, 0x3BFFFF94u, 0x4BFFFEE8u,
+    0x5484083Cu, 0x38C60100u, 0x38E70004u, 0x38630001u, 0x4200FCD8u, 0xE3E10028u, 0xCBE10020u, 0x83E1001Cu,
+    0x38210030u, 0x4E800020u,
+};
+enum { IDCT_N = 226 };
+
+int cx_jit_criidct_match(const u8 *code, u32 step)
+{
+    u32 k;
+    for (k = 0; k < IDCT_N; k += step)
+    {
+        u32 m = (k == 4 || k == 6 || k == 23 || k == 25 || k == 29 || k == 30 || k == 37 || k == 38) ? 0xFFFF0000u : 0xFFFFFFFFu;
+        if ((cx_load_be32(code + 4 * k) ^ s_criIdct[k]) & m) return 0;
+    }
+    return 1;
+}
+
+const u32 *cx_jit_criidct_words(u32 *count)
+{
+    *count = IDCT_N;
+    return s_criIdct;
+}
+
+#if defined(_XBOX)
+#define IDCT_SEL(a, c, b) ((float)__fsel((a), (c), (b)))
+#else
+#define IDCT_SEL(a, c, b) ((a) >= -0.0f ? (c) : (b))
+#endif
+
+static CX_INLINE s16 idct_q(float f)
+{
+    if (f != f) return 0;
+    if (f < -32768.0f) return -32768;
+    if (f > 32767.0f) return 32767;
+    return (s16)(s32)f;
+}
+
+static CX_INLINE void idct_rows(const float *x, float *o, float k1, float k2, float k3, float k4)
+{
+    float f0 = x[0], f7 = x[2], f8 = x[4], f9 = x[6], f10 = x[8], f11 = x[10], f12 = x[12], f13 = x[14], f31;
+    f31 = f8 - f12;
+    f12 = f8 + f12;
+    f8 = f0 - f10;
+    f31 = f31 * k1;
+    f10 = f0 + f10;
+    f31 = f31 - f12;
+    f0 = f10 - f12;
+    f12 = f10 + f12;
+    f10 = f8 - f31;
+    f31 = f8 + f31;
+    f8 = f11 - f9;
+    f9 = f11 + f9;
+    f11 = f7 - f13;
+    f13 = f7 + f13;
+    f7 = f13 - f9;
+    f9 = f13 + f9;
+    f13 = f8 - f11;
+    f11 = f11 * k3;
+    f8 = f8 * k2;
+    f13 = f13 * k4;
+    f7 = f7 * k1;
+    f11 = f11 - f13;
+    f8 = f8 - f13;
+    f13 = f12 - f9;
+    f11 = f11 - f9;
+    f9 = f12 + f9;
+    f7 = f7 - f11;
+    f12 = f31 - f11;
+    f11 = f31 + f11;
+    f8 = f8 - f7;
+    f31 = f0 - f8;
+    f8 = f0 + f8;
+    f0 = f10 - f7;
+    f7 = f10 + f7;
+    o[0] = f9, o[1] = f11, o[2] = f7, o[3] = f8, o[4] = f31, o[5] = f0, o[6] = f12, o[7] = f13;
+}
+
+static CX_INLINE void idct_cols(const float *x, float *o, float k1, float k2, float k3, float k4, float k5, float k6)
+{
+    float f0 = x[0], f11 = x[8], f12 = x[16], f9 = x[24], f31 = x[32], f8 = x[40], f13 = x[48], f7 = x[56], f10;
+    f10 = f12 - f13;
+    f13 = f12 + f13;
+    f12 = f0 - f31;
+    f10 = f10 * k1;
+    f31 = f0 + f31;
+    f10 = f10 - f13;
+    f0 = f31 - f13;
+    f13 = f31 + f13;
+    f31 = f12 - f10;
+    f10 = f12 + f10;
+    f12 = f8 - f9;
+    f9 = f8 + f9;
+    f8 = f11 - f7;
+    f7 = f11 + f7;
+    f11 = f7 - f9;
+    f9 = f7 + f9;
+    f7 = f12 - f8;
+    f8 = f8 * k3;
+    f12 = f12 * k2;
+    f7 = f7 * k4;
+    f11 = f11 * k1;
+    f8 = f8 - f7;
+    f12 = f12 - f7;
+    f7 = f13 - f9;
+    f8 = f8 - f9;
+    f9 = f13 + f9;
+    f11 = f11 - f8;
+    f13 = f10 - f8;
+    f8 = f10 + f8;
+    f12 = f12 - f11;
+    f10 = f0 - f12;
+    f12 = f0 + f12;
+    f0 = f31 - f11;
+    f11 = f31 + f11;
+    o[0] = f9 + IDCT_SEL(f9, k5, k6);
+    o[8] = f8 + IDCT_SEL(f8, k5, k6);
+    o[16] = f11 + IDCT_SEL(f11, k5, k6);
+    o[24] = f12 + IDCT_SEL(f12, k5, k6);
+    o[32] = f10 + IDCT_SEL(f10, k5, k6);
+    o[40] = f0 + IDCT_SEL(f0, k5, k6);
+    o[48] = f13 + IDCT_SEL(f13, k5, k6);
+    o[56] = f7 + IDCT_SEL(f7, k5, k6);
+}
+
+int cx_jit_hle_criidct(CxJit *j, u32 pc, u32 index)
+{
+    static CX_ALIGN(16) float s_t[64], s_r[64];
+    static u32 s_calls;
+#if !CX_HOST_BIG_ENDIAN
+    static float s_in[64];
+#endif
+#if defined(_XBOX)
+    static u32 s_vmxChecked, s_vmxBad;
+#endif
+    CxGekko *c = &j->sys->cpu;
+    u8 *ram = j->sys->bus.ram;
+    const u8 *code;
+    u32 ctx = c->gpr[3], mask = c->gpr[4], sp = c->gpr[1], cf, op, T, tab, dAddr, hAddr, out[6], b, i, k, cyc = 18 + 5;
+    u32 r0 = 6, r5, r9 = c->gpr[9];
+    float K[12], H;
+    double D;
+    int full = 0;
+    j->curIndex = index;
+    if (pc - 0x80000000u > (u32)CX_RAM_SIZE - 4 * IDCT_N || !cx_jit_criidct_match(ram + (pc - 0x80000000u), (s_calls++ & 63) ? 15 : 1) ||
+        !(c->msr & CX_MSR_FP) || (c->spr[CX_SPR_HID2] & 0xA0000000u) != 0xA0000000u ||
+        (c->spr[CX_SPR_GQR0] & 0x00070007u) != 0 || (c->spr[CX_SPR_GQR0 + 7] & 0x3F07u) != 0x0007u ||
+        !loop_range(j, ctx, 76, 0) || !loop_range(j, sp - 48, 48, 1))
+        goto refuse;
+    if (c->ps1[31] & 0x1FFFFFFFull)
+    {
+        u32 e = (u32)(c->ps1[31] >> 52) & 0x7FF;
+        if (e < 897 || e > 1150) goto refuse;
+    }
+    code = ram + (pc - 0x80000000u);
+    tab = (cx_load_be32(code + 4 * 4) << 16) + (u32)(s32)(s16)cx_load_be32(code + 4 * 6);
+    dAddr = (cx_load_be32(code + 4 * 23) << 16) + (u32)(s32)(s16)cx_load_be32(code + 4 * 25);
+    hAddr = (cx_load_be32(code + 4 * 29) << 16) + (u32)(s32)(s16)cx_load_be32(code + 4 * 30);
+    if (hAddr != (cx_load_be32(code + 4 * 37) << 16) + (u32)(s32)(s16)cx_load_be32(code + 4 * 38)) goto refuse;
+    cf = cx_load_be32(ram + (ctx + 44 - 0x80000000u));
+    op = cx_load_be32(ram + (ctx + 48 - 0x80000000u));
+    T = cx_load_be32(ram + (ctx + 72 - 0x80000000u));
+    if (!loop_range(j, tab, 48, 0) || !loop_range(j, dAddr, 8, 0) || !loop_range(j, hAddr, 4, 0) || ((cf | T) & 3) ||
+        !loop_range(j, cf, 6 * 256, 0) || !loop_range(j, op, 24, 0) || !loop_range(j, T, 256, 1) ||
+        !g4q_apart(T, 256, cf, 6 * 256) || !g4q_apart(T, 256, ctx, 76) || !g4q_apart(T, 256, op, 24))
+        goto refuse;
+    for (b = 0; b < 6; b++)
+    {
+        out[b] = 0;
+        if (!((mask << b) & 0x80000000u)) continue;
+        out[b] = cx_load_be32(ram + (op + 4 * b - 0x80000000u));
+        if (!loop_range(j, out[b], 128, 1) || !g4q_apart(out[b], 128, cf, 6 * 256) || !g4q_apart(out[b], 128, T, 256) ||
+            !g4q_apart(out[b], 128, ctx, 76) || !g4q_apart(out[b], 128, op, 24))
+            goto refuse;
+    }
+    for (k = 0; k < 12; k++) K[k] = g4q_lf(ram + (tab - 0x80000000u) + 4 * k);
+    H = g4q_lf(ram + (hAddr - 0x80000000u));
+    {
+        u64 bits = ((u64)cx_load_be32(ram + (dAddr - 0x80000000u)) << 32) | cx_load_be32(ram + (dAddr + 4 - 0x80000000u));
+        memcpy(&D, &bits, 8);
+    }
+    r5 = tab;
+    for (b = 0; b < 6; b++)
+    {
+        const u8 *cb = ram + (cf + 256 * b - 0x80000000u);
+        u8 *o;
+        if (!((mask << b) & 0x80000000u)) { cyc += 7; continue; }
+        o = ram + (out[b] - 0x80000000u);
+        r9 = out[b];
+        if ((s8)ram[ctx + b - 0x80000000u] == 0)
+        {
+            float f7 = g4q_lf(cb), a;
+            s32 iv;
+            u32 w;
+            if ((double)f7 < D) { a = f7 - H; cyc += 58; }
+            else { a = H + f7; cyc += 57; }
+            if (a != a) iv = (s32)0x80000000u;
+            else if (a >= 2147483648.0f) iv = 0x7FFFFFFF;
+            else if (a <= -2147483648.0f) iv = (s32)0x80000000u;
+            else iv = (s32)a;
+            w = (u32)iv & 0xFFFFu;
+            w |= w << 16;
+            for (i = 0; i < 128; i += 4) cx_store_be32(o + i, w);
+            r0 = w;
+            r5 = cx_load_be32(code + 4 * 23) << 16;
+        }
+        else
+        {
+#if CX_HOST_BIG_ENDIAN
+            const float *in = (const float *)cb;
+#else
+            const float *in = s_in;
+            for (i = 0; i < 64; i++) s_in[i] = g4q_lf(cb + 4 * i);
+#endif
+            for (i = 0; i < 4; i++)
+            {
+                idct_rows(in + 16 * i, s_t + 16 * i, K[0], K[2], K[4], K[6]);
+                idct_rows(in + 16 * i + 1, s_t + 16 * i + 8, K[1], K[3], K[5], K[7]);
+            }
+            for (i = 0; i < 8; i++)
+                idct_cols(s_t + i, s_r + i, K[i & 1], K[2 + (i & 1)], K[4 + (i & 1)], K[6 + (i & 1)], K[8 + (i & 1)], K[10 + (i & 1)]);
+#if defined(_XBOX)
+            if (!((size_t)o & 15) && !s_vmxBad)
+            {
+                for (i = 0; i < 64; i += 8)
+                    __stvx(__vpkswss(__vctsxs(__lvx(s_r + i, 0), 0), __vctsxs(__lvx(s_r + i + 4, 0), 0)), o + 2 * i, 0);
+                if (s_vmxChecked < 4096)
+                {
+                    s_vmxChecked++;
+                    for (i = 0; i < 64; i++)
+                    {
+                        u16 v = (u16)idct_q(s_r[i]);
+                        if (o[2 * i] != (u8)(v >> 8) || o[2 * i + 1] != (u8)v)
+                        {
+                            if (!s_vmxBad) CX_WARN("[hle] inverse DCT: the vector conversion differs (%02X%02X for %04X): not used", o[2 * i], o[2 * i + 1], v);
+                            s_vmxBad = 1;
+                            o[2 * i] = (u8)(v >> 8);
+                            o[2 * i + 1] = (u8)v;
+                        }
+                    }
+                }
+            }
+            else
+#endif
+                for (i = 0; i < 64; i++)
+                {
+                    u16 v = (u16)idct_q(s_r[i]);
+                    o[2 * i] = (u8)(v >> 8);
+                    o[2 * i + 1] = (u8)v;
+                }
+            full = 1;
+            r0 = 0;
+            r5 = T + 248;
+            cyc += 538;
+        }
+        cx_bus_mark(&j->sys->bus, out[b] - 0x80000000u, 128);
+    }
+    if (full)
+    {
+        u8 *t = ram + (T - 0x80000000u);
+        for (i = 0; i < 64; i++) g4q_sf(t + 4 * i, s_t[i]);
+        cx_bus_mark(&j->sys->bus, T - 0x80000000u, 256);
+    }
+    c->ps1[31] &= ~0x1FFFFFFFull;
+    c->gpr[0] = r0;
+    c->gpr[3] = ctx + 6;
+    c->gpr[4] = mask << 6;
+    c->gpr[5] = r5;
+    c->gpr[6] = cf + 6 * 256;
+    c->gpr[7] = op + 24;
+    c->gpr[8] = T;
+    c->gpr[9] = r9;
+    c->ctr = 0;
+    c->cycles += cyc;
+    c->pc = c->npc = c->lr;
+    j->stats.nativeLoops++;
+    j->stats.nativeLoopIters += 6;
+    return 1;
+refuse:
+    j->stats.nativeLoopRefused++;
+    return 0;
+}
+
 static const u32 s_barnFind[36] = {
     0x9421FFE8u, 0x7C0802A6u, 0x93E10014u, 0x9001001Cu, 0x80033878u, 0x7C9F2378u, 0x38633878u, 0x9061000Cu,
     0x48000034u, 0x38630008u, 0x480C1215u, 0x7FE4FB78u, 0x38A0FFFFu, 0x480B5439u, 0x2C030000u, 0x40820010u,
@@ -1569,7 +2105,7 @@ static const u32 s_barnCase[37] = {
     0x54E3063Eu, 0x39294519u, 0x7C0348AEu, 0x700B0001u, 0x41820008u, 0x38630020u, 0x550B063Eu, 0x7C0B48AEu,
     0x70090001u, 0x41820008u, 0x396B0020u, 0x7C6B1850u, 0x4E800020u,
 };
-enum { BARN_GET = 0x7F3AB9A0, BARN_CMP = 0x7F39FBD0 };
+static u32 s_barnGetPc, s_barnCmpPc;
 
 static int s_barnOk;
 
@@ -1577,16 +2113,32 @@ const u32 *cx_jit_loop_barnfind_words(int which, u32 *count)
 {
     static const u32 n[4] = { 36, 2, 12, 37 };
     *count = n[which & 3];
-    if (!which) s_barnOk = 0;
     return which == 1 ? s_barnGet : which == 2 ? s_barnCmp : which == 3 ? s_barnCase : s_barnFind;
 }
 
-static int barn_code_is(CxJit *j, u32 ea, const u32 *w, u32 n)
+void cx_jit_barnfind_at(u32 pc, const u8 *code)
 {
-    u32 k, phys;
-    if (cx_gekko_translate(&j->sys->cpu, ea, 0, 0, &phys) || phys > (u32)CX_RAM_SIZE - 4 * n) return 0;
-    for (k = 0; k < n; k++)
-        if (cx_load_be32(j->sys->bus.ram + phys + 4 * k) != w[k]) return 0;
+    s_barnGetPc = bl_target(code + 4 * 10, pc + 4 * 10);
+    s_barnCmpPc = bl_target(code + 4 * 13, pc + 4 * 13);
+    s_barnOk = 0;
+}
+
+static const u8 *barn_code(CxJit *j, u32 ea, const u32 *w, u32 n)
+{
+    u32 phys;
+    if (cx_gekko_translate(&j->sys->cpu, ea, 0, 0, &phys) || phys > (u32)CX_RAM_SIZE - 4 * n) return NULL;
+    return !w || code_words(j->sys->bus.ram + phys, w, n) ? j->sys->bus.ram + phys : NULL;
+}
+
+static CX_NOINLINE int barn_calls_ok(CxJit *j)
+{
+    const u8 *cmp, *cas;
+    u32 k;
+    if (!barn_code(j, s_barnGetPc, s_barnGet, 2) || !(cmp = barn_code(j, s_barnCmpPc, s_barnCmp, 12)) ||
+        !(cas = barn_code(j, bl_target(cmp + 4 * 5, s_barnCmpPc + 4 * 5), NULL, 37)))
+        return 0;
+    for (k = 0; k < 37; k++)
+        if ((cx_load_be32(cas + 4 * k) ^ s_barnCase[k]) & (k == 9 || k == 11 || k == 23 || k == 25 ? 0xFFFF0000u : 0xFFFFFFFFu)) return 0;
     return 1;
 }
 
@@ -1602,7 +2154,7 @@ int cx_jit_hle_loop_barnfind(CxJit *j, u32 pc, u32 index)
     static u32 s_head[WALKS], s_walk[WALKS][STEPS][2];
     CxGekko *c = &j->sys->cpu;
     u8 *ram = j->sys->bus.ram;
-    u8 low[NAME], cap[NAME];
+    u16 want[NAME];
     u8 *slot;
     const u8 *p, *wanted;
     u32 cur, head, node, next, n = 0, k, i, room, r10 = c->gpr[10];
@@ -1614,8 +2166,7 @@ int cx_jit_hle_loop_barnfind(CxJit *j, u32 pc, u32 index)
     p = g4q_at(j, c->gpr[1] + 12, 4, 0);
     wanted = g4q_at(j, c->gpr[31], 1, 0);
     if (!s_barnOk)
-        s_barnOk = barn_code_is(j, BARN_GET, s_barnGet, 2) && barn_code_is(j, BARN_CMP, s_barnCmp, 12) &&
-                   barn_code_is(j, 0x8000986Cu, s_barnCase, 37);
+        s_barnOk = barn_calls_ok(j);
     if (!slot || !p || !wanted || !s_barnOk)
     {
         j->stats.nativeLoopRefused++;
@@ -1629,8 +2180,7 @@ int cx_jit_hle_loop_barnfind(CxJit *j, u32 pc, u32 index)
     {
         u32 b = wanted[i], up = b - 'A' < 26u;
         if (b & 0x80) { i = room; break; }
-        low[i] = (u8)(b + (up << 5));
-        cap[i] = (u8)up;
+        want[i] = (u16)(b + (up << 5) + (up << 8));
         if (!b) break;
     }
     if (i >= room || !g4q_r32(j, cur, &node))
@@ -1665,19 +2215,19 @@ int cx_jit_hle_loop_barnfind(CxJit *j, u32 pc, u32 index)
         room = 0x1000 - (ea & 0xFFF);
         for (i = 0, k = 1; i < room; i++)
         {
-            u32 b = name[i], up = b - 'A' < 26u;
+            u32 b = name[i], up = b - 'A' < 26u, x = want[i];
             if (b & 0x80) break;
             k += 6;
             if (!b)
             {
-                if (low[i]) w = k + 12 + cap[i];
+                if (x) w = k + 12 + (x >> 8);
                 break;
             }
-            k += 12 + up + cap[i];
+            k += 12 + up + (x >> 8);
             last = b + (up << 5);
-            if (last != low[i])
+            if (last != (x & 0xFF))
             {
-                w = k + 12 + up + cap[i];
+                w = k + 12 + up + (x >> 8);
                 break;
             }
             k += 2;
@@ -1698,5 +2248,302 @@ int cx_jit_hle_loop_barnfind(CxJit *j, u32 pc, u32 index)
         j->stats.nativeLoops++;
         j->stats.nativeLoopIters += n;
     }
+    return 0;
+}
+
+static const u32 s_nfPrefix[41] = {
+    0x9421FFD0u, 0x7C0802A6u, 0x90010034u, 0x39610030u, 0x485BCD8Du, 0x8003001Cu, 0x7C9D2378u, 0x80A10008u,
+    0x83E30014u, 0x5400103Au, 0x9081000Cu, 0x7FDF0214u, 0x90A10010u, 0x90810014u, 0x48000008u, 0x3BFF0004u,
+    0x7C1FF040u, 0x41820034u, 0x809F0000u, 0x7FA3EB78u, 0x80840004u, 0x485C41FDu, 0x2C030000u, 0x38000000u,
+    0x41820010u, 0x7C03E840u, 0x40820008u, 0x38000001u, 0x2C000000u, 0x4182FFC8u, 0x7C1FF040u, 0x4182000Cu,
+    0x807F0000u, 0x48000008u, 0x38600000u, 0x39610030u, 0x485BCD59u, 0x80010034u, 0x7C0803A6u, 0x38210030u,
+    0x4E800020u,
+};
+static const u32 s_nfList[35] = {
+    0x9421FFE0u, 0x7C0802A6u, 0x90010024u, 0x39610020u, 0x485BEA0Du, 0x2C040000u, 0x7C7D1B78u, 0x7C9E2378u,
+    0x4082000Cu, 0x38600000u, 0x4800004Cu, 0x83E30000u, 0x48000028u, 0x809F0000u, 0x7FC3F378u, 0x80840000u,
+    0x4BFEFE71u, 0x2C030000u, 0x4182000Cu, 0x38600001u, 0x48000024u, 0x3BFF0004u, 0x801D0008u, 0x807D0000u,
+    0x5400103Au, 0x7C030214u, 0x7C1F0040u, 0x4082FFC8u, 0x38600000u, 0x39610020u, 0x485BE9F1u, 0x80010024u,
+    0x7C0803A6u, 0x38210020u, 0x4E800020u,
+};
+static const u32 s_nfStrstr[27] = {
+    0x2C040000u, 0x38A3FFFFu, 0x4D820020u, 0x88C40000u, 0x2C060000u, 0x40820044u, 0x4E800020u, 0x4800003Cu,
+    0x7C003040u, 0x40820034u, 0x38E5FFFFu, 0x3904FFFFu, 0x8C070001u, 0x8C680001u, 0x7C001840u, 0x4082000Cu,
+    0x2C000000u, 0x4082FFECu, 0x2C030000u, 0x4082000Cu, 0x7CA32B78u, 0x4E800020u, 0x8C050001u, 0x2C000000u,
+    0x4082FFC0u, 0x38600000u, 0x4E800020u,
+};
+static const u32 s_nfEqual[10] = {
+    0x9421FFF0u, 0x7C0802A6u, 0x90010014u, 0x485DEAD9u, 0x7C600034u, 0x5403D97Eu, 0x80010014u, 0x7C0803A6u,
+    0x38210010u, 0x4E800020u,
+};
+static const u32 s_nfCase[40] = {
+    0x3CA08072u, 0x38A57BE0u, 0x80C50038u, 0x88030000u, 0x38A00001u, 0x38630001u, 0x7C070774u, 0x280700FFu,
+    0x41810008u, 0x38A00000u, 0x2C050000u, 0x41820008u, 0x4800000Cu, 0x80A60010u, 0x7CE538AEu, 0x88040000u,
+    0x7CE70774u, 0x38A00001u, 0x38840001u, 0x7C000774u, 0x280000FFu, 0x41810008u, 0x38A00000u, 0x2C050000u,
+    0x41820008u, 0x4800000Cu, 0x80A60010u, 0x7C0500AEu, 0x7C000774u, 0x7C070000u, 0x4080000Cu, 0x3860FFFFu,
+    0x4E800020u, 0x4081000Cu, 0x38600001u, 0x4E800020u, 0x2C070000u, 0x4082FF78u, 0x38600000u, 0x4E800020u,
+};
+static int nf_words(const u8 *code, const u32 *w, u32 n, u32 skipLow)
+{
+    u32 k;
+    for (k = 0; k < n; k++)
+    {
+        u32 v = cx_load_be32(code + 4 * k), e = w[k];
+        if ((e & 0xFC000003u) == 0x48000001u) { v &= 0xFC000003u; e &= 0xFC000003u; }
+        else if (k < 32 && (skipLow >> k & 1)) { v >>= 16; e >>= 16; }
+        if (v != e) return 0;
+    }
+    return 1;
+}
+
+static u32 nf_target(const u8 *ram, u32 at)
+{
+    u32 d = cx_load_be32(ram + at) & 0x03FFFFFCu;
+    if (d & 0x02000000u) d |= 0xFC000000u;
+    return at + d;
+}
+
+int cx_jit_names_match(const u8 *ram, u32 phys)
+{
+    u32 t;
+    if (phys > CX_RAM_SIZE - 41 * 4) return 0;
+    t = cx_load_be32(ram + phys);
+    if (t == s_nfPrefix[0] && nf_words(ram + phys, s_nfPrefix, 41, 0))
+    {
+        t = nf_target(ram, phys + 21 * 4);
+        return t <= CX_RAM_SIZE - 27 * 4 && nf_words(ram + t, s_nfStrstr, 27, 0) ? 1 : 0;
+    }
+    if (t == s_nfList[0] && nf_words(ram + phys, s_nfList, 35, 0))
+    {
+        t = nf_target(ram, phys + 16 * 4);
+        if (t > CX_RAM_SIZE - 10 * 4 || !nf_words(ram + t, s_nfEqual, 10, 0)) return 0;
+        t = nf_target(ram, t + 3 * 4);
+        return t <= CX_RAM_SIZE - 40 * 4 && nf_words(ram + t, s_nfCase, 40, 3) ? 2 : 0;
+    }
+    return 0;
+}
+
+const u32 *cx_jit_names_words(int which, u32 *count)
+{
+    static const u32 n[5] = { 41, 35, 27, 10, 40 };
+    static const u32 *const w[5] = { s_nfPrefix, s_nfList, s_nfStrstr, s_nfEqual, s_nfCase };
+    *count = n[which];
+    return w[which];
+}
+
+static const u8 *nf_at(CxJit *j, u32 ea, u32 len, u32 *room)
+{
+    u32 o = ea & 0x3FFFFFFFu, r;
+    if ((ea >> 30) != 2 && (ea >> 30) != 3) return NULL;
+    if ((ea >> 29) == 7) return NULL;
+    if (o < CX_RAM_SIZE) r = CX_RAM_SIZE - o;
+    else if (g_cxWii && o >= CX_MEM2_BASE && o - CX_MEM2_BASE < CX_MEM2_SIZE) r = CX_MEM2_SIZE - (o - CX_MEM2_BASE);
+    else return NULL;
+    if (r < len) return NULL;
+    if (room) *room = r;
+    return j->sys->bus.ram + o;
+}
+
+enum { NF_NAME = 256, NF_MAX = 4096 };
+
+struct NfMemo { u32 arr, n, str, sum, sys, stamp, res, cyc; };
+enum { NF_MEMO = 1024 };
+static NfMemo s_nfMemo[NF_MEMO];
+
+struct NfList { u32 self, str, arr, n, stamp, res, cyc, sys; };
+enum { NF_LIST = 2048 };
+static NfList s_nfLists[NF_LIST];
+
+void cx_jit_names_forget(void)
+{
+    memset(s_nfMemo, 0, sizeof(s_nfMemo));
+    memset(s_nfLists, 0, sizeof(s_nfLists));
+}
+
+static NfMemo *nf_memo(CxJit *j, int which, u32 arr, const u8 *ap, u32 n, u32 str, const u8 *s, u32 room, int *hit)
+{
+    u32 sum = (u32)which + (n ? cx_load_be32(ap) + 3 * cx_load_be32(ap + 4 * (n - 1)) : 0), v, k, h;
+    NfMemo *m;
+    *hit = 0;
+    for (k = 0; k + 4 <= room && k < NF_NAME; k += 4)
+    {
+        v = cx_load_be32(s + k);
+        if ((v - 0x01010101u) & ~v & 0x80808080u)
+        {
+            if (!(v >> 24)) v = 0;
+            else if (!(v >> 16 & 255)) v &= 0xFF000000u;
+            else if (!(v >> 8 & 255)) v &= 0xFFFF0000u;
+            sum = ((sum << 5) | (sum >> 27)) + (v ^ 0x9E3779B9u);
+            break;
+        }
+        sum = ((sum << 5) | (sum >> 27)) + (v ^ 0x9E3779B9u);
+    }
+    h = (arr >> 2) ^ (str >> 1) ^ (str >> 11) ^ (arr >> 13) ^ (u32)which;
+    m = &s_nfMemo[h & (NF_MEMO - 1)];
+    v = (u32)(j->sys->frames >> 4) + 1;
+    if (m->arr == arr && m->n == n && m->str == str && m->sum == sum && m->stamp == v && m->sys == (u32)(uintptr_t)j->sys) *hit = 1;
+    else
+    {
+        m->arr = arr, m->n = n, m->str = str, m->sum = sum, m->sys = (u32)(uintptr_t)j->sys;
+        m->stamp = 0;
+    }
+    return m;
+}
+
+static void nf_keep(CxJit *j, NfMemo *m, u32 res, u32 cyc)
+{
+    m->res = res, m->cyc = cyc;
+    m->stamp = (u32)(j->sys->frames >> 4) + 1;
+}
+
+static int nf_answer(CxJit *j, const NfMemo *m)
+{
+    CxGekko *c = &j->sys->cpu;
+    c->gpr[3] = m->res;
+    c->cycles += m->cyc;
+    c->pc = c->npc = c->lr;
+    j->stats.nativeLoops++;
+    return 1;
+}
+
+int cx_jit_hle_names_prefix(CxJit *j, u32 pc, u32 index)
+{
+    CxGekko *c = &j->sys->cpu;
+    const u8 *self, *arr, *hay, *e, *name;
+    u32 n, k, i, len, room, p, cyc = 26, res = 0;
+    NfMemo *m;
+    int hit;
+    (void)pc;
+    j->curIndex = index;
+    self = nf_at(j, c->gpr[3], 0x20, NULL);
+    hay = nf_at(j, c->gpr[4], 1, &room);
+    if (!self || !hay) goto guest;
+    n = cx_load_be32(self + 0x1C);
+    if (n > NF_MAX) goto guest;
+    arr = n ? nf_at(j, cx_load_be32(self + 0x14), 4 * n, NULL) : self;
+    if (!arr) goto guest;
+    m = nf_memo(j, 1, cx_load_be32(self + 0x14), arr, n, c->gpr[4], hay, room, &hit);
+    if (hit) return nf_answer(j, m);
+    if (room > NF_NAME) room = NF_NAME;
+    for (len = 0; len < room && hay[len]; len++) {}
+    if (len == room) goto guest;
+    for (k = 0; k < n; k++)
+    {
+        if (k + 8 < n && (e = nf_at(j, cx_load_be32(arr + 4 * (k + 8)), 8, NULL)) != NULL) BARN_FETCH(e);
+        if (k + 4 < n && (e = nf_at(j, cx_load_be32(arr + 4 * (k + 4)), 8, NULL)) != NULL &&
+            (name = nf_at(j, cx_load_be32(e + 4), 1, NULL)) != NULL) BARN_FETCH(name);
+        e = nf_at(j, cx_load_be32(arr + 4 * k), 8, NULL);
+        if (!e) goto guest;
+        p = cx_load_be32(e + 4);
+        if (p)
+        {
+            name = nf_at(j, p, 1, &room);
+            if (!name) goto guest;
+            for (i = 0; i < room && name[i] && name[i] == hay[i]; i++) {}
+            if (i == room) goto guest;
+            if (name[i])
+            {
+                cyc += 23 + 5 * len + 9 * i;
+                continue;
+            }
+            cyc += 12 + 7 * i;
+        }
+        res = cx_load_be32(arr + 4 * k);
+        cyc += 14;
+        break;
+    }
+    nf_keep(j, m, res, cyc + 12);
+    c->gpr[3] = res;
+    c->cycles += cyc + 12;
+    c->pc = c->npc = c->lr;
+    j->stats.nativeLoops++;
+    j->stats.nativeLoopIters += k;
+    return 1;
+guest:
+    j->stats.nativeLoopRefused++;
+    return 0;
+}
+
+int cx_jit_hle_names_list(CxJit *j, u32 pc, u32 index)
+{
+    CxGekko *c = &j->sys->cpu;
+    const u8 *ram = j->sys->bus.ram, *self = NULL, *arr, *want, *name, *tab, *t;
+    u8 low[NF_NAME];
+    u32 n = 0, k, i, len, room, at, cyc = 16, res = 0, b;
+    NfList *m = NULL;
+    j->curIndex = index;
+    if (!c->gpr[4]) k = 0;
+    else
+    {
+        self = nf_at(j, c->gpr[3], 12, NULL);
+        want = nf_at(j, c->gpr[4], 1, &room);
+        if (!self || !want) goto guest;
+        n = cx_load_be32(self + 8);
+        if (n > NF_MAX) goto guest;
+        arr = n ? nf_at(j, cx_load_be32(self), 4 * n, NULL) : self;
+        if (!arr) goto guest;
+        i = (c->gpr[3] >> 2) * 5 ^ (c->gpr[4] >> 1);
+        m = &s_nfLists[(i ^ (i >> 11)) & (NF_LIST - 1)];
+        at = (u32)(j->sys->frames >> 6) + 1;
+        if (m->self == c->gpr[3] && m->str == c->gpr[4] && m->arr == cx_load_be32(self) && m->n == n && m->stamp == at && m->sys == (u32)(uintptr_t)j->sys)
+        {
+            c->gpr[3] = m->res;
+            c->cycles += m->cyc;
+            c->pc = c->npc = c->lr;
+            j->stats.nativeLoops++;
+            return 1;
+        }
+        at = nf_target(ram, (pc & 0x01FFFFFFu) + 16 * 4);
+        at = nf_target(ram, at + 3 * 4);
+        t = nf_at(j, (cx_load_be32(ram + at) << 16) + (u32)(s32)(s16)(cx_load_be32(ram + at + 4) & 0xFFFF) + 0x38, 4, NULL);
+        if (t) t = nf_at(j, cx_load_be32(t) + 0x10, 4, NULL);
+        tab = t ? nf_at(j, cx_load_be32(t), 128, NULL) : NULL;
+        if (!arr || !tab) goto guest;
+        if (room > NF_NAME) room = NF_NAME;
+        for (len = 0; len < room; len++)
+        {
+            b = want[len];
+            low[len] = b & 0x80 ? (u8)b : tab[b];
+            if (!low[len]) break;
+        }
+        if (len == room) goto guest;
+        for (k = 0; k < n; k++)
+        {
+            if (k + 8 < n && (t = nf_at(j, cx_load_be32(arr + 4 * (k + 8)), 4, NULL)) != NULL) BARN_FETCH(t);
+            if (k + 4 < n && (t = nf_at(j, cx_load_be32(arr + 4 * (k + 4)), 4, NULL)) != NULL &&
+                (name = nf_at(j, cx_load_be32(t), 1, NULL)) != NULL) BARN_FETCH(name);
+            t = nf_at(j, cx_load_be32(arr + 4 * k), 4, NULL);
+            name = t ? nf_at(j, cx_load_be32(t), 1, &room) : NULL;
+            if (!name) goto guest;
+            for (i = 0; i <= len && i < room; i++)
+            {
+                b = name[i];
+                if (!(b & 0x80)) b = tab[b];
+                if (b != low[i]) break;
+            }
+            if (i < room && i > len)
+            {
+                res = 1;
+                cyc += 29 * (len + 1) + 30;
+                break;
+            }
+            if (i == room) goto guest;
+            cyc += 54 + 29 * i;
+        }
+    }
+    if (m)
+    {
+        m->self = c->gpr[3], m->str = c->gpr[4], m->arr = cx_load_be32(self), m->n = n;
+        m->res = res, m->cyc = cyc + 9, m->sys = (u32)(uintptr_t)j->sys;
+        m->stamp = (u32)(j->sys->frames >> 6) + 1;
+    }
+    c->gpr[3] = res;
+    c->cycles += cyc + 9;
+    c->pc = c->npc = c->lr;
+    j->stats.nativeLoops++;
+    j->stats.nativeLoopIters += k;
+    return 1;
+guest:
+    j->stats.nativeLoopRefused++;
     return 0;
 }

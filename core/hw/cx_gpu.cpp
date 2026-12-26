@@ -383,12 +383,14 @@ static void on_cp(CxGPU *g, u32 reg, u32 value)
     g->cpRegs[reg & 0xFF] = value;
     if (reg == 0x50 || reg == 0x60)
     {
+        if (g_cxGxSameState && value == (reg == 0x50 ? g->vcdLo : g->vcdHi)) return;
         if (reg == 0x50) g->vcdLo = value;
         else g->vcdHi = value;
         memset(g->vtxSize, 0, sizeof(g->vtxSize));
     }
     else if (reg >= 0x70 && reg < 0x98 && (reg & 0xF) < 8)
     {
+        if (g_cxGxSameState && value == g->vat[reg & 7][(reg >> 4) - 7]) return;
         g->vat[reg & 7][(reg >> 4) - 7] = value;
         g->vtxSize[reg & 7] = 0;
     }
@@ -453,6 +455,7 @@ void cx_gpu_ring_publish(CxSystem *s)
     cx_lwsync();
     r->wr = r->wrLocal;
     r->wrPublished = r->wrLocal;
+    r->cvLast = NULL;
     cx_sync();
     if (r->sleeping) r->kick(r->user);
 }
@@ -859,6 +862,8 @@ struct DlcEntry
     CxGxDlCached c;
 };
 enum { DLC_SEEN = 1, DLC_CACHED = 2, DLC_NEVER = 4, DLC_SLOTS = 1u << 14, DLC_PROBATION = 32 };
+u64 g_cxDlcWhy[8];
+enum { DLC_WHY_SHIFT = 8 };
 static DlcEntry *s_dlc;
 static int s_dlcCap;
 static u32 s_dlcMn[12], s_dlcMx[12], s_dlcDs[12];
@@ -985,11 +990,11 @@ int g_cxDlcMemo = 1;
 enum { DLC_MEMO = 1024 };
 static u32 s_dlcMemo[DLC_MEMO][2], s_dlcMemoCalls;
 static CX_INLINE u32 dlc_memo_slot(u32 addr, u32 size) { return (((addr >> 5) ^ (size << 7)) * 2654435761u) >> 22; }
-static void dlc_memo_set(u32 addr, u32 size)
+static void dlc_memo_set(u32 addr, u32 size, u32 why)
 {
     u32 *m = s_dlcMemo[dlc_memo_slot(addr, size)];
     if (!g_cxDlcMemo) return;
-    m[0] = addr | 1;
+    m[0] = addr | 1 | (why << 1);
     m[1] = size;
 }
 
@@ -1009,10 +1014,11 @@ static int dlc_call(CxSystem *s, const u8 *p, u32 addr, u32 size)
     {
         const u32 *m = s_dlcMemo[dlc_memo_slot(addr, size)];
         if (!(++s_dlcMemoCalls & 0xFFFFF)) memset(s_dlcMemo, 0, sizeof(s_dlcMemo));
-        else if (m[0] == (addr | 1) && m[1] == size)
+        else if ((m[0] & ~14u) == (addr | 1) && m[1] == size)
         {
             g_cxDlcStat[6]++;
             g_cxDlcStat[12]++;
+            g_cxDlcWhy[(m[0] >> 1) & 7]++;
             return 0;
         }
     }
@@ -1098,7 +1104,7 @@ static int dlc_geo(CxSystem *s, const u8 *p, u32 addr, u32 size, u32 pre)
     DlcEntry *e = NULL;
     u64 lh;
     state = dlc_state(g);
-    if (g_cxDlcLog) dlc_log(s, addr, size, state);
+    if (g_cxDlcLog > 0) dlc_log(s, addr, size, state);
     h = g_cxDlcSlotState ? (((addr >> 5) ^ (state * 0x9E3779B1u)) * 2654435761u) >> 18 : (addr >> 5) * 2654435761u >> 18;
     for (k = 0; k < 8; k++)
     {
@@ -1110,6 +1116,7 @@ static int dlc_geo(CxSystem *s, const u8 *p, u32 addr, u32 size, u32 pre)
     {
         g_cxDlcStat[6]++;
         g_cxDlcStat[12]++;
+        g_cxDlcWhy[(e->flags >> DLC_WHY_SHIFT) & 7]++;
         return 0;
     }
     if (!(e->flags & DLC_CACHED) && be->dlPaused && be->dlPaused(be->user))
@@ -1151,8 +1158,8 @@ static int dlc_geo(CxSystem *s, const u8 *p, u32 addr, u32 size, u32 pre)
         while (off < size && !p[off]) off++;
         if (off >= size || p[off] < 0x80 || p[off] > 0xBF)
         {
-            e->flags |= DLC_NEVER;
-            dlc_memo_set(addr, size);
+            e->flags |= DLC_NEVER | (1u << DLC_WHY_SHIFT);
+            dlc_memo_set(addr, size, 1);
             g_cxDlcStat[2]++;
             g_cxDlcStat[14]++;
             return 0;
@@ -1181,13 +1188,13 @@ static int dlc_geo(CxSystem *s, const u8 *p, u32 addr, u32 size, u32 pre)
             if (g_cxDlcDump > 0) { g_cxDlcDump--; dlc_dump(s, p, addr, size); }
             g_cxDlcStat[2]++;
             g_cxDlcStat[13]++;
-            if (++e->fails >= 2) e->flags |= DLC_NEVER;
+            if (++e->fails >= 2) e->flags |= DLC_NEVER | (2u << DLC_WHY_SHIFT);
             return 1;
         }
         if (ni < (u32)g_cxDlcMinIndices)
         {
             e->flags |= DLC_NEVER;
-            dlc_memo_set(addr, size);
+            dlc_memo_set(addr, size, 0);
             g_cxDlcStat[6]++;
             g_cxDlcStat[11]++;
             return 1;
@@ -1195,7 +1202,7 @@ static int dlc_geo(CxSystem *s, const u8 *p, u32 addr, u32 size, u32 pre)
         if (!be->dlStore(be->user, v, nv, stride, ix, ni, e->c.handle))
         {
             g_cxDlcStat[2]++;
-            if (++e->fails >= 2) e->flags |= DLC_NEVER;
+            if (++e->fails >= 2) e->flags |= DLC_NEVER | (3u << DLC_WHY_SHIFT);
             return 1;
         }
         for (k = 0; k < 12; k++)
@@ -1228,6 +1235,16 @@ static int dlc_geo(CxSystem *s, const u8 *p, u32 addr, u32 size, u32 pre)
         }
         e->gen = be->dlGen(be->user);
         e->hits = 0;
+        if (g_cxDlcLog < 0)
+        {
+            char line[400];
+            int n = 0;
+            g_cxDlcLog++;
+            for (k = 0; k < 12; k++)
+                if (e->rLen[k]) n += sprintf(line + n, " a%u %08X+%u", k, e->rFrom[k], e->rLen[k]);
+            line[n] = 0;
+            CX_INFO("[dlcap] %08X+%u state %08X: %u vertices %u indices, failures %u, gen %u:%s", addr, size, state, nv, ni, e->fails, e->gen, line);
+        }
         e->flags |= DLC_CACHED;
         g_cxDlcStat[1]++;
         return 1;
@@ -1235,8 +1252,19 @@ static int dlc_geo(CxSystem *s, const u8 *p, u32 addr, u32 size, u32 pre)
     if (g_cxDlCheck && (++e->hits <= DLC_PROBATION || e->hits % (u32)g_cxDlCheck == 0) && dlc_arrays(s, e) != e->ahash)
     {
         g_cxDlcStat[4]++;
+        if (g_cxDlcDump > 0)
+        {
+            char line[400];
+            int n = 0;
+            g_cxDlcDump--;
+            for (k = 0; k < 12; k++)
+                if (e->rLen[k]) n += sprintf(line + n, " a%u %08X+%u", k, e->rFrom[k], e->rLen[k]);
+            line[n] = 0;
+            CX_INFO("[dlc] arrays changed under list %08X+%u at replay %u (failure %u):%s", addr, size, e->hits, e->fails + 1, line);
+            dlc_dump(s, p, addr, size);
+        }
         e->flags &= ~DLC_CACHED;
-        if (++e->fails >= 2) e->flags |= DLC_NEVER;
+        if (++e->fails >= 2) e->flags |= DLC_NEVER | (4u << DLC_WHY_SHIFT);
         return 0;
     }
     {
@@ -1300,7 +1328,7 @@ u32 cx_gpu_ring_consume(CxGpuRing *r)
             total += 8;
             if (kind == CX_RING_DROPXFB)
             {
-                g_cxGxDropXfb = 1;
+                g_cxGxDropXfb |= arg ? (int)arg : 1;
                 continue;
             }
             if (kind == CX_RING_MARK)
@@ -1912,6 +1940,17 @@ u64 cx_gpu_xfb_copies(CxSystem *s)
     return s->gpu.xfbCopies;
 }
 
+u64 cx_gpu_primitives(CxSystem *s)
+{
+    return s->gpu.mode == CX_GPU_HANDOFF ? s->gpu.ring->parser->ps->gpu.primitives : s->gpu.primitives;
+}
+
+u32 cx_gpu_copy_dest(CxSystem *s)
+{
+    const CxGPU *g = s->gpu.mode == CX_GPU_HANDOFF ? &s->gpu.ring->parser->ps->gpu : &s->gpu;
+    return (g->bpRegs[0x4B] & 0xFFFFFF) << 5;
+}
+
 static CX_NOINLINE u32 command(CxSystem *s, const u8 *p, u32 avail, int inDisplayList)
 {
     CxGPU *g = &s->gpu;
@@ -2064,6 +2103,60 @@ static CX_NOINLINE u32 command(CxSystem *s, const u8 *p, u32 avail, int inDispla
     return n;
 }
 
+static u32 idle_commands(const CxGPU *g, const u32 *xf, const u8 *p, u32 avail, u32 *n)
+{
+    u32 off = 0, k = 0;
+    while (off < avail)
+    {
+        const u8 *q = p + off;
+        u32 left = avail - off, op = q[0];
+        if (op == 0x08)
+        {
+            if (left < 6 || g->cpRegs[q[1]] != cx_load_be32(q + 2)) break;
+            off += 6;
+        }
+        else if (op == 0x00)
+        {
+            off++;
+            while (off + 4 <= avail && ((uintptr_t)(p + off) & 3) && !p[off]) off++;
+            while (off + 4 <= avail && !((uintptr_t)(p + off) & 3) && !*(const u32 *)(p + off)) off += 4;
+        }
+        else if (op == 0x61)
+        {
+            u32 r;
+            if (left < 5 || g->bpMask != 0xFFFFFF) break;
+            r = q[1];
+            if (!(r < 0x40 || (r >= 0x80 && r < 0xE0) || (r >= 0xE8 && r < 0xFE))) break;
+            if (g->bpRegs[r] != (((u32)q[2] << 16) | ((u32)q[3] << 8) | q[4])) break;
+            off += 5;
+        }
+        else if (op == 0x10 && xf)
+        {
+            u32 a, c, i;
+            if (left < 5) break;
+            c = (q[2] & 0xF) + 1;
+            a = ((u32)q[3] << 8) | q[4];
+            if (left < 5 + c * 4 || a < 0x1000 || a + c > CX_XF_SIZE) break;
+            for (i = 0; i < c; i++)
+                if (xf[a + i] != cx_load_be32(q + 5 + 4 * i)) break;
+            if (i < c) break;
+            off += 5 + c * 4;
+        }
+        else break;
+        k++;
+    }
+    *n = k;
+    return off;
+}
+
+static void gap_count(const u8 *p, u32 avail)
+{
+    if (avail < 2) return;
+    g_cxGxGapNext[p[0]]++;
+    if (p[0] == 0x61) g_cxGxGapReg[0][p[1]]++;
+    else if (p[0] == 0x08) g_cxGxGapReg[1][p[1]]++;
+}
+
 static CX_INLINE u32 fast_command(CxSystem *s, const u8 *p, u32 avail, int inDisplayList)
 {
     CxGPU *g = &s->gpu;
@@ -2128,6 +2221,72 @@ static CX_INLINE u32 fast_command(CxSystem *s, const u8 *p, u32 avail, int inDis
         if (g_cxBboxActive) cx_gx_bbox_track(s, op, p + 3, count);
         if (g_cxRtSkipNow && !s_dlcCap) return n;
         if (s_dlcCap) dlc_draw(s, op, p + 3, count);
+        if (g_cxGxRun && op < 0xA8 && !s_dlcCap && !g_cxBboxActive && !g_cxDlSkip && n + 3 <= avail && (p[n] == op || g_cxGxRun >= 2))
+        {
+            enum { RUN_PRIMS = 64, RUN_VERTICES = 2048, RUN_WRITES = 256 };
+            CxGxRunWrite rw[RUN_WRITES];
+            u32 nw = 0, wu;
+            const u8 *rd[RUN_PRIMS];
+            u32 rn[RUN_PRIMS], k = 0, off = n, tot = count, idle = 0, joined = 0;
+            while (k < RUN_PRIMS && off + 3 <= avail)
+            {
+                u32 c2, n2, at = off, ni = 0;
+                if (p[at] != op)
+                {
+                    if (g_cxGxRun < 2 || p[at] >= 0x80) break;
+                    for (;;)
+                    {
+                        u32 reg, one;
+                        at += idle_commands(g, s->gx->xf, p + at, avail - at, &one);
+                        ni += one;
+                        if (at + 6 > avail || p[at] != 0x08 || nw >= RUN_WRITES) break;
+                        reg = p[at + 1];
+                        if ((reg & 0xE0) != 0xA0 || (reg & 0xF) >= 12) break;
+                        rw[nw].at = k;
+                        rw[nw].reg = reg;
+                        rw[nw].old = g->cpRegs[reg];
+                        rw[nw].value = g->cpRegs[reg] = cx_load_be32(p + at + 2);
+                        nw++;
+                        ni++;
+                        at += 6;
+                    }
+                    if (at + 3 > avail) break;
+                    if (p[at] != op)
+                    {
+                        if (g_cxGxDrawTiming) gap_count(p + at, avail - at);
+                        break;
+                    }
+                }
+                c2 = ((u32)p[at + 1] << 8) | p[at + 2];
+                n2 = 3 + c2 * vsize;
+                if (at + n2 > avail || tot + c2 > RUN_VERTICES) break;
+                idle += ni;
+                if (ni) joined++;
+                off = at;
+                rd[k] = p + off + 3;
+                rn[k] = c2;
+                k++;
+                tot += c2;
+                off += n2;
+            }
+            for (wu = nw; wu--; ) g->cpRegs[rw[wu].reg] = rw[wu].old;
+            while (nw && rw[nw - 1].at >= k) nw--;
+            if (k)
+            {
+                cx_gx_run_offer(rd, rn, k, rw, nw);
+                cx_gx_hw_draw(s, op, p + 3, count);
+                if (cx_gx_run_taken())
+                {
+                    g->primitives += k;
+                    g_cxGxGapStat[0] += idle;
+                    g_cxGxGapStat[1] += joined;
+                    g->vertices += tot - count;
+                    if (nw) g->cpGen++;
+                    return off;
+                }
+                return n;
+            }
+        }
         cx_gx_hw_draw(s, op, p + 3, count);
         return n;
     }
@@ -2137,7 +2296,7 @@ static CX_INLINE u32 fast_command(CxSystem *s, const u8 *p, u32 avail, int inDis
         if (avail < n) return 0;
         g->primitives++;
         g->vertices += count;
-        if (s->gxBackend && !s->softGpu && !g_cxGpuNoDraw && !g_cxRtSkipNow) cx_gx_hw_draw_pre(s, p[1], (const u32 *)(p + off), count, stride);
+        if (s->gxBackend && !s->softGpu && !g_cxGpuNoDraw && !g_cxRtSkipNow) cx_gx_hw_draw_pre(s, p[1], (const u32 *)(p + off), count, stride, p[3]);
         return n;
     }
     if (op == 0xFD && g->mode == CX_GPU_RENDER)
@@ -2163,7 +2322,7 @@ static CX_INLINE u32 fast_command(CxSystem *s, const u8 *p, u32 avail, int inDis
 static u32 skim(CxSystem *s, const u8 *p, u32 avail, int inDisplayList, int stopAtList)
 {
     CxGPU *g = &s->gpu;
-    u32 done = 0, count = 0;
+    u32 done = 0, count = 0, prims = 0;
     while (done < avail)
     {
         const u8 *q = p + done;
@@ -2181,6 +2340,7 @@ static u32 skim(CxSystem *s, const u8 *p, u32 avail, int inDisplayList, int stop
             }
             n = 3 + (((u32)q[1] << 8) | q[2]) * vs;
             if (left < n) break;
+            prims++;
         }
         else if (op == 0x00)
         {
@@ -2243,6 +2403,7 @@ static u32 skim(CxSystem *s, const u8 *p, u32 avail, int inDisplayList, int stop
         count++;
     }
     g->commands += count;
+    g->primitives += prims;
     return done;
 }
 
@@ -2263,6 +2424,7 @@ static u32 convert_draw(CxSystem *s, const u8 *p, u32 avail)
     }
     n = 3 + count * vs;
     if (avail < n) return 0;
+    g->primitives++;
     if (g_cxGpuTrace) g_cxGpuTrace(p, n);
     if (!count || !vs) return n;
     stride = cx_gx_vtx_prepare(s, vat, r->cvMatA, r->cvMatB, &dec);
@@ -2283,6 +2445,30 @@ static u32 convert_draw(CxSystem *s, const u8 *p, u32 avail)
         }
     }
     need = count * stride * 4;
+    if (g_cxGxRun >= 2 && r->cvLast && r->cvEnd == r->wrLocal && r->cvLast[1] == op && count < 256 &&
+        (op < 0x88 || (op >= 0x90 && op < 0x98) || (op >= 0x98 && count >= 4 && !(count & 1))) &&
+        (((u32)r->cvLast[6] << 8) | r->cvLast[7]) == stride)
+    {
+        u32 had = ((u32)r->cvLast[4] << 8) | r->cvLast[5];
+        if (had + count <= 1024 && (op >= 0x98 ? (r->cvLast[3] ? r->cvLast[3] : had) == count : had % (op < 0x88 ? 4 : 3) == 0))
+        {
+            d = ring_reserve(s, need);
+            if (d && r->cvLast && d == r->buf + r->cvEnd && !((u32)(uintptr_t)d & 15))
+            {
+                cx_gx_vtx_convert(s, p + 3, count, (u32 *)d);
+                if (op >= 0x98) r->cvLast[3] = (u8)count;
+                had += count;
+                r->cvLast[4] = (u8)(had >> 8);
+                r->cvLast[5] = (u8)had;
+                r->wrLocal += need;
+                r->cvEnd = r->wrLocal;
+                r->converted++;
+                r->convertedBytes += need;
+                g_cxGxGapStat[3]++;
+                return n;
+            }
+        }
+    }
     d = ring_reserve(s, 8 + 15 + need);
     if (!d) return n;
     off = 8 + ((16 - (((u32)(uintptr_t)d + 8) & 15)) & 15);
@@ -2296,6 +2482,8 @@ static u32 convert_draw(CxSystem *s, const u8 *p, u32 avail)
     d[7] = (u8)stride;
     cx_gx_vtx_convert(s, p + 3, count, (u32 *)(d + off));
     r->wrLocal += off + need;
+    r->cvLast = d;
+    r->cvEnd = r->wrLocal;
     r->converted++;
     r->convertedBytes += need;
     return n;
@@ -2307,6 +2495,15 @@ static u32 feed_convert(CxSystem *s, const u8 *p, u32 avail, int inList)
     u32 done = 0, seg = 0, n;
     for (;;)
     {
+        if (g_cxGxRun >= 2 && done == seg && g->ring->cvLast && g->ring->cvEnd == g->ring->wrLocal)
+        {
+            u32 ni;
+            done += idle_commands(g, NULL, p + done, avail - done, &ni);
+            seg = done;
+            g->commands += ni;
+            g_cxGxGapStat[2] += ni;
+            if (g_cxGxDrawTiming && done < avail) gap_count(p + done, avail - done);
+        }
         done += skim(s, p + done, avail - done, inList, 2);
         if (done >= avail) break;
         if (p[done] - 0x80u < 0x28)

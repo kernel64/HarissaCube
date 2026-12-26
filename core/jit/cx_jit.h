@@ -102,7 +102,10 @@ struct CxJitStats
     u64 nativeLoopRefused;
     u64 nativeLoops, nativeLoopIters;
     u64 fifoSpecs;
+    u64 drawPreps;
+    u64 drawFills;
     u64 drawSkips;
+    u64 drawSteps;
     u64 ndJudgeSkips;
     u64 ndJudgeCalls, ndJudgeNodes;
     u64 memcpyCalls, memcpyBytes, memcpyGuest, memcpyCode, memcpyVm;
@@ -130,6 +133,11 @@ struct CxJitStats
     u64 ticksCompile, ticksRun, ticksHelper, ticksEvents, ticksInterp;
     u64 fmRedo;
 };
+
+extern u64 g_cxJitMovieRows;
+extern int g_cxScDrain;
+extern u32 g_cxTazCheck;
+extern u32 g_cxVp6Check;
 
 struct CxJit
 {
@@ -268,6 +276,13 @@ struct CxJit
     int retStack;
     int hle;
     u32 hleMask;
+    u32 stepSkipped;
+    u32 spanNext;
+    u32 drawnRow;
+    u32 prepNext;
+    u32 prepAt[5], drawAsk;
+    u32 drawFnAt;
+    u32 drawHold;
     u32 drawSkipCount;
     u64 spinLast, spinNext;
     u32 spinPc, spinIdle;
@@ -289,6 +304,7 @@ struct CxJit
     int fpEnNative;
     int dmalNative;
     int strNative;
+    int resvNative;
     int brxNative;
     int qScale;
     int hleRet;

@@ -15,8 +15,10 @@ struct CxDisc
     u64 size;
     CxFile *file;
     int wii;
+    int noHashes;
+    int noCrypt;
     CxWiiCrypt *crypt;
-    CxDisc() : format(0), size(0), file(NULL), wii(0), crypt(NULL) {}
+    CxDisc() : format(0), size(0), file(NULL), wii(0), noHashes(0), noCrypt(0), crypt(NULL) {}
     virtual ~CxDisc();
     virtual int Read(u64 offset, u8 *out, u32 len) = 0;
     virtual int ReadWii(u64 partDataOffset, u64 offset, u8 *out, u32 len);

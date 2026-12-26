@@ -1,5 +1,56 @@
 # Changes
 
+## 0.2.1 beta (2026-12-26)
+
+The region in brackets is the version of the game that was tested. Other versions can run differently.
+
+**Faster games**
+
+- Some games now leave out some pictures when the Xbox 360 falls behind: the game runs faster, but
+  the picture is less smooth. To turn it off for a game: **Render frame skip: Off** in the settings of the in-game
+  menu, then **Save for this game only**.
+- Super Mario Galaxy (Europe): 86-100% in the first levels (63-78% before).
+- Super Mario Galaxy 2 (USA): 63-100% in its opening and first town (57-88% before).
+- The Legend of Zelda: The Wind Waker (USA): 92-100% on Outset Island (80-90% before).
+- Animal Crossing: City Folk (Europe): full speed in the town (about 80% before, #1). The Nunchuk is
+  plugged in by itself.
+- Sonic Colors (USA): 92-100% in the first act (about 50% before, #26).
+- Sphinx and the Cursed Mummy (USA, Europe): full speed in the scenes tested (26-45% before, #73).
+- Super Smash Bros. Melee (USA): full speed on Hyrule Temple (about 72% before).
+- Tatsunoko vs. Capcom (Europe): full speed in the opening movie and in a match.
+- Taz: Wanted (Europe): 94-100% (40-70% before), with more pictures per second (#19, #63).
+- Star Fox Adventures (USA): about 97% in the opening scenes (65% before, #13).
+- Star Fox: Assault (USA): the opening movie at about 97% (47% before, #20). The missions are not faster.
+- Four Swords Adventures (USA): 87-90% in the scene tested (77% before).
+- Metroid Prime (Europe): about full speed in the scene tested.
+- Barnyard, Monster House and The Simpsons: Hit & Run: their speed settings are now meant for every
+  version of the disc (#63). Tested only on Barnyard (Europe), Monster House (Europe) and The Simpsons
+  (USA): please report how the other versions run.
+- Spartan: Total Warrior (France) loads faster (#53).
+
+**Games fixed**
+
+- Super Mario Galaxy 2 (USA): no more freeze on the white screen after the first launch star. The star
+  pointer is much steadier, and the picture behind its questions is complete (#78).
+- Super Mario Galaxy (Europe): the HOME Menu runs at full speed (it was at about 3%, #76, #36).
+- Mario Party 9 (USA) starts, and plays at about full speed.
+- Def Jam: Vendetta (USA): its movies are shown (black screen with sound before).
+- Metroid Prime (USA): a save state could damage the game's memory, and the game crashed later (#67).
+  This should be fixed, but we could not confirm it on the crash itself. States made with an older
+  version can still hold the damage.
+- Pandora's Tower (Europe): no more white squares in place of pictures when the console's memory is full (#66).
+- Harvest Moon: A Wonderful Life (USA): text and water are drawn right (#68).
+- Skyward Sword (Europe): the pointer reaches the left and right edges of the screen (#65).
+- Old pictures no longer flash in some logos and movies (SpongeBob's Globs of Doom, Europe, #15).
+
+**Other fixes**
+
+- HarissaCube starts faster: the black screen before the games list is about a third shorter, and the
+  program is 7 MB instead of 65 MB.
+- A long pause of a game, while it loads for example, no longer cuts the sound.
+- Wii Remotes answer more often in games that use the pointer: it is steadier.
+- Wii images made with NKit are read.
+
 ## 0.2.0 beta (2026-12-18)
 
 **Faster games**

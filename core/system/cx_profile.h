@@ -17,6 +17,7 @@ struct CxWaitLoop
     u32 leave;
 };
 
+enum { CX_SLOWCPU_MOVIE = 1000 };
 struct CxGameProfile
 {
     const char *id;
@@ -51,6 +52,12 @@ struct CxGameProfile
     int dlCheck;
     u32 gpuLate;
     const u32 *drawFn;
+    int keepPipe;
+    int drawStep;
+    const u32 *drawSpan;
+    const u32 *drawHold;
+    const u32 *const *drawFill;
+    const u32 *const *drawPrep;
 };
 
 extern const u32 *g_cxPatches;
@@ -75,5 +82,7 @@ extern const u32 *g_cxDbPatches[4];
 extern u32 g_cxDbPatchCount;
 
 const CxGameProfile *cx_game_profile(const char *gameId);
+const char *cx_game_letters(const char *gameId);
+void cx_game_profile_lines(const char *gameId, char *out, u32 size);
 
 #endif

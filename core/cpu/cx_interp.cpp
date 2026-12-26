@@ -92,8 +92,16 @@ int g_cxFastIgnoreEnables = 1;
 int g_cxYieldIdleForce = -1;
 int g_cxSearchNone, g_cxSearchNoneForce = -1;
 int g_cxDrawSkip, g_cxFrameSkip;
+int g_cxSkipLate, g_cxSkipMax, g_cxSkipGap;
 const u32 *g_cxDrawFn;
+const u32 *const *g_cxDrawPrep;
+const u32 *const *g_cxDrawFill;
+u32 g_cxDrawFillPc[4];
+const u32 *g_cxDrawHold;
+u32 g_cxDrawStep;
+int g_cxStepSkip;
 u32 g_cxDrawFnPc;
+u32 g_cxDrawSpan[5];
 int g_cxIcbiLog;
 int g_cxFprf;
 

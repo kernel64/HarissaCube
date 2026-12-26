@@ -25,6 +25,9 @@ extern int g_gxOnePs;
 extern int g_gxZResolve;
 extern int g_gxNoPix;
 extern int g_gxTexLowMb;
+extern int g_gxTexDxt;
+extern int g_gxTexDxtMb;
+extern int g_gxMemHog;
 extern int g_gxXfbFilter;
 extern int g_gxLogicBlend;
 extern int g_gxZBlendOld;
@@ -35,6 +38,7 @@ extern volatile u32 g_xbViW, g_xbViH;
 extern int g_gxNoCall;
 extern int g_gxDrawMode;
 extern int g_gxTexQuick;
+extern int g_gxTexBusy;
 extern int g_gxDebug;
 extern int g_gxLogFrame;
 extern int g_gxShaderAsync;
@@ -45,6 +49,7 @@ int xb_gx_new_frame(XbGx *x);
 void xb_gx_present(XbGx *x, u32 xfbAddr, void (*overlay)(void *user), void *user);
 void xb_gx_present_ram(XbGx *x, u32 xfbAddr, void (*overlay)(void *user), void *user);
 extern volatile u32 g_xbRamXfbW, g_xbRamXfbH, g_xbRamXfbLine;
+extern volatile u32 g_xbRamXfbX0, g_xbRamXfbX1, g_xbRamXfbY0, g_xbRamXfbY1;
 
 struct XbGxView
 {
@@ -61,6 +66,7 @@ struct XbGxView
 };
 void xb_gx_set_view(const XbGxView *v);
 
+extern int g_gxCopyCheck;
 extern int g_gxCopyRam;
 extern u32 g_gxCopyLive;
 void xb_gx_copies_to_ram(XbGx *x);
@@ -77,6 +83,7 @@ struct XbGxStats
     u32 efbCopyHits;
     u32 efbCopyParts;
     u32 efbCopyDepth;
+    u32 copiesGone;
     u32 dlcPauses;
     u32 dlcStores, dlcStoreKB, dlcStoreIdx, dlcStrides;
     u32 dlcFullV, dlcFullI, dlcTooBig;

@@ -21,6 +21,7 @@
 #include "../../core/system/cx_hle_thp.h"
 #include "../../core/jit/cx_recomp.h"
 #include "../../core/system/cx_profile.h"
+#include "../../core/system/cx_region.h"
 #include "../../core/jit/cx_ppc_emit.h"
 #include "../../core/disc/cx_disc.h"
 #include "../../core/disc/cx_file.h"
@@ -997,7 +998,7 @@ static void ListGames(std::vector<GameEntry> &out)
             {
                 const GameHdr *c = GameHdrFind(cache, &fd);
                 GameHdr n;
-                if (c)
+                if (c && c->id[0])
                 {
                     n = *c;
                     memcpy(g.id, n.id, sizeof(g.id));
@@ -1070,6 +1071,54 @@ static u32 RamXfbHash(u32 addr, u32 w, u32 h, u32 lineBytes)
         for (k = 0; k < w / 2; k += 16) hash = (hash ^ p[k]) * 16777619u;
     }
     return hash;
+}
+struct CxEmptyCopies
+{
+    u64 prims;
+    u32 run;
+    int live;
+    struct { u32 addr, hash; int set, live; u64 changed; u32 x0, x1, y0, y1; } ref[2];
+    u32 next;
+};
+static u32 s_xfbSnap[2][640 / 2 * 576];
+
+static int XfbSnapFits(u32 addr, u32 w, u32 h, u32 lineBytes)
+{
+    return w && h && w <= 640 && h <= 576 && (addr & g_cxRamMask) + lineBytes * h <= g_cxRamAlloc;
+}
+
+static void XfbSnapTake(CxEmptyCopies *e, u32 k, u32 w, u32 h, u32 lineBytes)
+{
+    u32 y;
+    e->ref[k].x0 = e->ref[k].x1 = e->ref[k].y0 = e->ref[k].y1 = 0;
+    if (!XfbSnapFits(e->ref[k].addr, w, h, lineBytes)) return;
+    for (y = 0; y < h; y++)
+        memcpy(s_xfbSnap[k] + y * (w / 2), s_sys.bus.ram + (e->ref[k].addr & g_cxRamMask) + y * lineBytes, w / 2 * 4);
+}
+
+static void XfbSnapGrow(CxEmptyCopies *e, u32 k, u32 w, u32 h, u32 lineBytes)
+{
+    u32 y, i, n = w / 2, x0 = e->ref[k].x0 / 2, x1 = e->ref[k].x1 / 2, y0 = e->ref[k].y0, y1 = e->ref[k].y1;
+    if (!XfbSnapFits(e->ref[k].addr, w, h, lineBytes)) return;
+    for (y = 0; y < h; y++)
+    {
+        const u32 *p = (const u32 *)(s_sys.bus.ram + (e->ref[k].addr & g_cxRamMask) + y * lineBytes), *q = s_xfbSnap[k] + y * n;
+        u32 a, b;
+        if (x1 && y >= y0 && y < y1 && !x0 && x1 == n) continue;
+        for (i = 0; i < n && p[i] == q[i]; i++) {}
+        if (i == n) continue;
+        a = i;
+        for (b = n; p[b - 1] == q[b - 1]; b--) {}
+        if (!x1) x0 = a, x1 = b, y0 = y;
+        if (a < x0) x0 = a;
+        if (b > x1) x1 = b;
+        if (y < y0) y0 = y;
+        if (y + 1 > y1) y1 = y + 1;
+    }
+    e->ref[k].x0 = x0 * 2;
+    e->ref[k].x1 = x1 * 2;
+    e->ref[k].y0 = y0;
+    e->ref[k].y1 = y1;
 }
 void CachePath(char *path, size_t n, const char *name);
 static void DrivePath(const char *folder, char *path, size_t n, const char *name);
@@ -1277,6 +1326,14 @@ static int s_memWriteN;
 static void ArWrite(u32 code, u32 v)
 {
     u8 *q = s_sys.bus.ram + ((code & 0x01FFFFFF) & g_cxRamMask);
+    if ((code >> 25) == 0x22)
+    {
+        u32 to = cx_load_be32(q) + (v >> 16), old;
+        if (to - 0x80000000u > (u32)CX_RAM_SIZE - 4 || (to & 3)) return;
+        old = cx_load_be32(s_sys.bus.ram + (to - 0x80000000u));
+        if (old == 1 || old == 2) cx_store_be32(s_sys.bus.ram + (to - 0x80000000u), v & 0xFFFF);
+        return;
+    }
     switch ((code >> 25) & 3)
     {
     case 0: *q = (u8)v; break;
@@ -1572,12 +1629,21 @@ static int s_speedLimit = 1;
 static int s_slowCpu;
 static int s_slowCpuFit;
 static int s_slowCpuFitNew;
+static int s_slowCpuMovie;
 static int s_slowCpuPatch;
 static int s_slowCpuGame, s_slowCpuFitGame;
 #define CPUCLOCK_UNSET (-99)
 static int s_cpuClockIni = CPUCLOCK_UNSET;
 static int s_cpuClockRow;
 static u64 s_limitWait;
+static int s_clockDither, s_dithHigh, s_dithLow;
+static int s_skipFloor;
+static int s_skipTryOne;
+static int s_skipByLate;
+static u32 s_dithChanges, s_dithSlices, s_dithLowSlices;
+static u64 s_limitCycles, s_limitQpc;
+static u64 s_clockAt;
+static double s_clockSecs;
 static u64 s_inputToPicture, s_inputToPictureN;
 static int s_inFlight = 1;
 static u64 s_presentWait;
@@ -1586,7 +1652,7 @@ enum { Q2_PIPE = 1, Q2_KEY, Q2_DRAWVS, Q2_DRAW, Q2_COPY, Q2_TMEM, Q2_PRESENT, Q2
        Q2_CALL, Q2_COPIES, Q2_TMEMLOAD, Q2_OWN };
 enum { Q2C_DLSTORE = 1, Q2C_RESYNC };
 enum { Q2W_STORE, Q2W_BIG, Q2W_TMEM, Q2W_OTHER, Q2W_COUNT };
-enum { Q2_INLINE_MAX = 256 * 1024 };
+enum { Q2_INLINE_MAX = 1024 * 1024 };
 
 struct Q2Head
 {
@@ -2012,6 +2078,11 @@ static void q2_replay(Q2Head *h)
         {
             const u8 *t = s_q2.pipe.tex[m].tlut;
             if (t && (u32)(t - s_q2.srcTmem) < CX_TMEM_SIZE) s_q2.pipe.tex[m].tlut = s_q2.tmem + (t - s_q2.srcTmem);
+            if (s_q2.pipe.tex[m].data2)
+            {
+                s_q2.pipe.tex[m].data = s_q2.tmem + (s_q2.pipe.tex[m].data - s_q2.srcTmem);
+                s_q2.pipe.tex[m].data2 = s_q2.tmem + (s_q2.pipe.tex[m].data2 - s_q2.srcTmem);
+            }
         }
         break;
     }
@@ -2168,7 +2239,7 @@ static int Rt2Start(void)
 {
     CxSystem *rs = s_rt.ring.rs;
     memset(&s_q2, 0, sizeof(s_q2));
-    s_q2.size = (s_render2Kb < 1024 ? 1024 : s_render2Kb > 32768 ? 32768 : s_render2Kb) << 10;
+    s_q2.size = (s_render2Kb < 4096 ? 4096 : s_render2Kb > 32768 ? 32768 : s_render2Kb) << 10;
     s_q2.buf = (u8 *)cx_big_alloc(s_q2.size);
     s_q2.wake = CreateEvent(NULL, FALSE, FALSE, NULL);
     s_q2.tmem = (u8 *)cx_big_alloc(CX_TMEM_SIZE + (CX_TMEM_SIZE >> 9) * sizeof(u32));
@@ -2874,16 +2945,19 @@ static void RtSkipSet(int level, int start)
 {
     if (!start && level == s_rtSkip) return;
     s_rtSkip = level;
-    if (g_cxDrawFn || g_cxDrawFnPc)
+    if (g_cxDrawFn || g_cxDrawFnPc || g_cxDrawSpan[0])
     {
         s_frameSkip = s_frameSkipIni != RTSKIP_UNSET ? s_frameSkipIni : level;
         if (!s_frameSkip) g_cxFrameSkip = 0;
+        if (s_frameSkip >= 0) g_cxSkipMax = 0;
+        if (start || s_frameSkip >= 0 || !g_cxDrawStep) g_cxStepSkip = 0;
+        if (s_frameSkip < 0 && g_cxDrawStep) g_cxFrameSkip = 0;
         s_rtSkipOk = 0;
     }
     g_cxRtSkip = level > 0 && s_rtSkipOk ? level : 0;
     s_rtSkipAuto = level < 0 && s_rtSkipOk;
     RtSkipAutoReset();
-    if (!start) CX_INFO("[rtskip] the menu asks for %d%s", level, level && (g_cxDrawFn || g_cxDrawFnPc) ? " (the game's draw call)" : level && !s_rtSkipOk ? " (off for this game)" : "");
+    if (!start) CX_INFO("[rtskip] the menu asks for %d%s", level, level && (g_cxDrawFn || g_cxDrawFnPc || g_cxDrawSpan[0]) ? " (the game's draw call)" : level && !s_rtSkipOk ? " (off for this game)" : "");
 }
 
 static void CpuClockSet(int level);
@@ -2919,6 +2993,26 @@ static int RunSlice(CxSystem *s, u64 cycles)
 }
 
 enum { RG_LIST = 0, RG_DASHBOARD, RG_RESET, RG_CONTINUE };
+static int GameKeepRtSkip(int rt)
+{
+    std::string text;
+    char line[512];
+    FILE *f = fopen(s_profilePath, "r");
+    int ok;
+    if (!f && rt < 0) return 1;
+    if (f)
+    {
+        while (fgets(line, sizeof(line), f))
+            if (strncmp(line, "rtskip=", 7)) text += line;
+        fclose(f);
+        if (!text.empty() && text[text.size() - 1] != '\n') text += '\n';
+    }
+    f = fopen(s_profilePath, "w");
+    if (!f) return 0;
+    ok = fprintf(f, "%srtskip=%d\n", text.c_str(), rt) > 0;
+    return fclose(f) == 0 && ok;
+}
+
 enum { M_RESUME = 0, M_SAVE, M_LOAD, M_SLOT, M_SETTINGS, M_DISC, M_RESET, M_LIST, M_DASHBOARD };
 static int s_menuRow[16], s_menuRows;
 
@@ -3017,6 +3111,7 @@ static int GameMenu(IDirect3DDevice9 *dev, XbGx *gx, int split, Config *c, int *
                     int rt = c->rtSkip;
                     if (s_rtSkipAutoGame && rt < 0) c->rtSkip = 0;
                     ok = ConfigWriteMenuKeys(c, s_settingsPath, 1);
+                    if (s_rtSkipAutoGame && ok) ok = GameKeepRtSkip(rt);
                     s_cfg.rtSkip = c->rtSkip;
                     c->rtSkip = rt;
                 }
@@ -3309,6 +3404,22 @@ static void SplitStop(int again)
     s_sp.want = again && s_sp.enabled;
 }
 
+static void ClockPut(u32 pct, u64 intervalCycle)
+{
+    LARGE_INTEGER f;
+    u64 cy = s_sys.cpu.cycles, from = s_clockAt > intervalCycle ? s_clockAt : intervalCycle;
+    if (pct == g_cxClockPct) return;
+    QueryPerformanceFrequency(&f);
+    if (cy > from) s_clockSecs += (double)(cy - from) / (double)cx_hz();
+    s_clockAt = cy;
+    if (s_limitQpc && cy >= s_limitCycles)
+    {
+        s_limitQpc += (u64)((double)(cy - s_limitCycles) * (double)f.QuadPart / (double)cx_hz());
+        s_limitCycles = cy;
+    }
+    cx_system_set_clock(&s_sys, pct);
+}
+
 static void CpuClockSet(int level)
 {
     int pct = level > 0 ? level : 100;
@@ -3321,6 +3432,7 @@ static void CpuClockSet(int level)
     }
     s_slowCpu = level > 0 ? 0 : s_slowCpuGame;
     s_slowCpuFit = level > 0 ? 0 : s_slowCpuFitGame;
+    s_dithHigh = 0;
     s_slowCpuFitNew = 1;
     cx_system_set_clock(&s_sys, (u32)pct);
     CX_INFO("[run] CPU clock row: %s, the emulated CPU at %u%%%s", level > 0 ? "fixed" : "Auto", g_cxClockPct,
@@ -3791,6 +3903,9 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
     u64 lastCopyFrame = 0, lastRamFrame = 0;
     u32 ramRef = 0;
     int ramRefSet = 0, ramTold = 0;
+    CxEmptyCopies empty;
+    memset(&empty, 0, sizeof(empty));
+    int xfbTrace = IniInt("game:\\harissacube.ini", "xfbtrace", 0);
     DWORD runTick0 = GetTickCount(), picTick = 0;
     u32 picCount = 0;
     LONG presentsSent = 0;
@@ -3804,11 +3919,15 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
     s_wiiWide = 0;
     const u32 *fps30Codes = gameId ? cx_game_profile(gameId)->fps30 : NULL;
     g_cfgFps30Avail = fps30Codes != NULL;
-    s_rtSkipAutoGame = gameId && cx_game_profile(gameId)->drawFn && cfg.rtSkip == 0;
+    s_rtSkipAutoGame = gameId && (cx_game_profile(gameId)->drawFn || cx_game_profile(gameId)->drawSpan) && cfg.rtSkip == 0;
     if (s_rtSkipAutoGame) cfg.rtSkip = -1;
     if (ConfigParseFile(&cfg, s_profilePath)) CX_INFO("[run] settings of this game from %s", s_profilePath);
     g_cxWiiMplus = IniInt("game:\\harissacube.ini", "wii_mplus", gameId ? cx_game_profile(gameId)->wiiMplus : 0);
+    g_cxWiiPtrWide = IniInt("game:\\harissacube.ini", "wii_ptrwide", g_cxWiiMplus == 2 ? 280 : 110);
+    if (g_cxWiiPtrWide < 50 || g_cxWiiPtrWide > 300) g_cxWiiPtrWide = 110;
     if (g_cxWiiMplus) cfg.wiiSideways = 0;
+    g_cxJitMem2 = IniInt("game:\\harissacube.ini", "jitmem2", 1);
+    g_cxWiiBtReports = IniInt("game:\\harissacube.ini", "btreports", 3);
     g_cxWiiGyroMap = IniInt("game:\\harissacube.ini", "wii_gyromap", 0);
     g_cxWiiShake = IniInt("game:\\harissacube.ini", "wiishake", 1);
     g_cxWiiTiltDeg = IniInt("game:\\harissacube.ini", "wiitiltdeg", 60);
@@ -3902,6 +4021,7 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
         g_cxPatchesOff = !IniInt("game:\\harissacube.ini", "gamepatch", 1);
         g_cxPeSyncForce = IniInt("game:\\harissacube.ini", "pesync", -1);
         g_cxPeMark = IniInt("game:\\harissacube.ini", "pemark", 1);
+        g_cxScDrain = IniInt("game:\\harissacube.ini", "scdrain", gameId && cx_game_profile(gameId)->keepPipe ? 0 : 1);
         g_cxGpuLate = (u32)IniInt("game:\\harissacube.ini", "gpulate", gameId ? (int)cx_game_profile(gameId)->gpuLate : 0);
         g_cxPeTokLog = IniInt("game:\\harissacube.ini", "petoklog", 0);
         {
@@ -3928,12 +4048,18 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
         }
         s_slowCpu = IniInt("game:\\harissacube.ini", "slowcpu", -1);
         s_slowCpuFit = 0;
+        s_slowCpuMovie = 0;
         s_slowCpuFitNew = 1;
         s_slowCpuPatch = 0;
         if (s_slowCpu < 0)
         {
             s_slowCpu = gameId ? cx_game_profile(gameId)->slowCpu : 0;
             s_slowCpuPatch = s_slowCpu && cx_game_profile(gameId)->patches != NULL;
+            if (s_slowCpu <= -CX_SLOWCPU_MOVIE)
+            {
+                s_slowCpu += CX_SLOWCPU_MOVIE;
+                s_slowCpuMovie = 1;
+            }
             if (s_slowCpu < 0)
             {
                 s_slowCpu = -s_slowCpu;
@@ -3941,6 +4067,12 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
             }
         }
         s_slowCpuFit = IniInt("game:\\harissacube.ini", "slowcpufit", s_slowCpuFit);
+        s_slowCpuMovie = IniInt("game:\\harissacube.ini", "slowcpumovie", s_slowCpuMovie);
+        s_clockDither = IniInt("game:\\harissacube.ini", "clockdither", 1);
+        s_skipByLate = IniInt("game:\\harissacube.ini", "skiplate", 1);
+        s_skipFloor = IniInt("game:\\harissacube.ini", "skipfloor", 1);
+        s_skipTryOne = IniInt("game:\\harissacube.ini", "skiptry", 1);
+        s_dithHigh = 0;
         s_slowCpuGame = s_slowCpu;
         s_slowCpuFitGame = s_slowCpuFit;
         if (s_cpuClockIni != CPUCLOCK_UNSET)
@@ -3956,7 +4088,7 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
         CX_INFO("[run] disc speed: %s (%s)", g_cxDiscSpeed ? "accurate" : "fast", s_discSpeedIni >= 0 ? "harissacube.ini" : "settings");
         if (s_slowCpu)
             CX_INFO("[run] slow CPU mode: the emulated CPU down to %d%% when the emulation falls behind%s", s_slowCpu,
-                    s_slowCpuFit ? " (fitted to what the console can run)" : "");
+                    s_slowCpuMovie ? " (fitted to what the console can run, only while a movie plays)" : s_slowCpuFit ? " (fitted to what the console can run)" : "");
         g_gxVbRing = IniInt("game:\\harissacube.ini", "vbring", -1);
         if (g_gxVbRing < 0) g_gxVbRing = gameId ? cx_game_profile(gameId)->vbRing : 0;
         g_cxGxFetch = IniInt("game:\\harissacube.ini", "gpufetch", 0);
@@ -4004,26 +4136,6 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
         useJit = 0;
     }
     if (useJit) s_sys.jit->checkStores = s_codeCheck >= 0 ? s_codeCheck : gameId ? cx_game_profile(gameId)->codeCheck : 0;
-    if (useJit && s_sys.jit->checkStores == 2)
-    {
-        u32 sites[CX_JIT_CKSITES + 1], k = 0;
-        char t[400];
-        const char *q = t;
-        t[0] = 0;
-        IniString("game:\\harissacube.ini", "codesites", t, sizeof(t));
-        while (*q && k < CX_JIT_CKSITES)
-        {
-            sites[k++] = (u32)strtoul(q, NULL, 16);
-            q = strchr(q, ',');
-            if (!q) break;
-            q++;
-        }
-        sites[k] = 0;
-        cx_jit_ck_sites(s_sys.jit, k ? sites : gameId ? cx_game_profile(gameId)->codeSites : NULL);
-        if (!s_sys.jit->ckSiteN) s_sys.jit->checkStores = 1;
-        CX_INFO("[jit] stores checked for code: %s (%u sites)", s_sys.jit->checkStores == 2 ? "the code-writing sites only" : "all",
-                s_sys.jit->ckSiteN);
-    }
     if (useJit && g_cxWindow && s_sys.bus.ram == g_cxWindow)
     {
         s_sys.jit->fastMem = 1;
@@ -4097,7 +4209,9 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
         s_sys.jit->cardOn = 1;
     }
     if (useJit) s_sys.jit->hle = IniInt("game:\\harissacube.ini", "hle", 1);
-    if (useJit) s_sys.jit->hleMask = (u32)IniInt("game:\\harissacube.ini", "hlemask", 0x7FF6FF);
+    if (useJit) s_sys.jit->hleMask = (u32)IniInt("game:\\harissacube.ini", "hlemask", 0xFFFF6FF);
+    g_cxVp6Check = (u32)IniInt("game:\\harissacube.ini", "vp6check", 0);
+    g_cxTazCheck = (u32)IniInt("game:\\harissacube.ini", "tazcheck", 0);
     if (useJit) s_sys.jit->rcBelady = IniInt("game:\\harissacube.ini", "jitbelady", 1);
     if (useJit) s_sys.jit->codePrefetch = (u32)IniInt("game:\\harissacube.ini", "jitcodepf", 0);
     if (useJit) s_sys.jit->dataPrefetch = (u32)IniInt("game:\\harissacube.ini", "jitdatapf", 0);
@@ -4115,6 +4229,7 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
         s_sys.jit->yieldGap = IniInt("game:\\harissacube.ini", "yieldgap", 2000);
     }
     if (useJit) s_sys.jit->strNative = IniInt("game:\\harissacube.ini", "jitstr", 1);
+    if (useJit) s_sys.jit->resvNative = IniInt("game:\\harissacube.ini", "jitresv", 1);
     if (useJit) s_sys.jit->brxNative = IniInt("game:\\harissacube.ini", "jitbrx", 1);
     if (useJit) s_sys.jit->dmalNative = IniInt("game:\\harissacube.ini", "jitdmal", 1);
     if (useJit) s_sys.jit->qScale = IniInt("game:\\harissacube.ini", "jitqscale", 1);
@@ -4219,6 +4334,28 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
         s_runNote = T_GAME_BOOT_FAILED;
         return RG_LIST;
     }
+    if (useJit && s_sys.jit->checkStores == 2)
+    {
+        u32 sites[CX_JIT_CKSITES + 1], k = 0;
+        char t[400];
+        const char *q = t;
+        t[0] = 0;
+        IniString("game:\\harissacube.ini", "codesites", t, sizeof(t));
+        while (*q && k < CX_JIT_CKSITES)
+        {
+            sites[k++] = (u32)strtoul(q, NULL, 16);
+            q = strchr(q, ',');
+            if (!q) break;
+            q++;
+        }
+        sites[k] = 0;
+        cx_jit_ck_sites(s_sys.jit, k ? sites : g_cxCodeSites);
+        if (!s_sys.jit->ckSiteN) s_sys.jit->checkStores = 1;
+        CX_INFO("[jit] stores checked for code: %s (%u sites)", s_sys.jit->checkStores == 2 ? "the code-writing sites only" : "all",
+                s_sys.jit->ckSiteN);
+    }
+    fps30Codes = g_cxFps30;
+    g_cfgFps30Avail = fps30Codes != NULL;
     if (s_discCount > 1 && !g_cxWii)
     {
         const char *paths[CX_DISC_MAX];
@@ -4389,6 +4526,8 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
             int dc = IniInt("game:\\harissacube.ini", "rtdlcheck", -1);
             g_cxDlCheck = dc >= 0 ? dc : gameId && cx_game_profile(gameId)->dlCheck ? cx_game_profile(gameId)->dlCheck : 8;
         }
+        g_cxGxRun = IniInt("game:\\harissacube.ini", "rtrun", 2);
+    { extern u32 g_cxEfbPeekZ; g_cxEfbPeekZ = (u32)IniInt("game:\\harissacube.ini", "peekz", 0); }
         g_cxGxDecMerge = IniInt("game:\\harissacube.ini", "decmerge", -1);
         if (g_cxGxDecMerge < 0) g_cxGxDecMerge = gameId ? cx_game_profile(gameId)->decMerge : 0;
         {
@@ -4399,7 +4538,7 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
         s_rtSkipOk = !g_gxCopyLive && s_ramXfb != 1 && !s_sp.enabled;
         if (s_rtSkipIni != RTSKIP_UNSET) cfg.rtSkip = s_rtSkipIni;
         RtSkipSet(cfg.rtSkip, 1);
-        if (g_cxDrawFn || g_cxDrawFnPc) CX_INFO("[gx] game frame skip: %d", s_frameSkip);
+        if (g_cxDrawFn || g_cxDrawFnPc || g_cxDrawSpan[0]) CX_INFO("[gx] game frame skip: %d", s_frameSkip);
         else if (s_rtSkip && !s_rtSkipOk) CX_INFO("[gx] render frame skip off for this game (copies to RAM, picture from RAM or split mode)");
         else if (s_rtSkip) CX_INFO("[gx] render frame skip: %d (%s)", s_rtSkip, s_rtSkipIni != RTSKIP_UNSET ? "harissacube.ini" : "settings");
         if (s_q2.thread && s_render2 == 1 && s_dspThread == s_render2Thread) beside = 1;
@@ -4599,12 +4738,73 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
             if (s_sys.exi.card[0].dirty && s_sys.cpu.cycles - s_sys.exi.card[0].lastChange > cx_hz() / 2)
                 cx_memcard_flush(&s_sys, 0);
             int copyPic = gx && !crashed && (split ? cx_gpu_xfb_copies(&s_sys) != lastXfb : xb_gx_new_frame(gx)), ramPic = 0;
+            if (gx && !crashed && s_ramXfb)
+            {
+                if (copyPic)
+                {
+                    u64 prims = cx_gpu_primitives(&s_sys);
+                    if (prims == empty.prims) empty.run++;
+                    else memset(&empty, 0, sizeof(empty));
+                    empty.prims = prims;
+                }
+                if (empty.run >= 3)
+                {
+                    u32 w, h, lineBytes, top = cx_vi_xfb_top(&s_sys), hash, k;
+                    int changed = 0;
+                    cx_vi_xfb_layout(&s_sys, &w, &h, &lineBytes);
+                    hash = RamXfbHash(top, w, h, lineBytes);
+                    for (k = 0; k < 2; k++)
+                        if (empty.ref[k].set && empty.ref[k].addr == top) break;
+                    if (k == 2)
+                    {
+                        k = empty.next++ % 2;
+                        empty.ref[k].addr = top;
+                        empty.ref[k].set = 1;
+                        empty.ref[k].live = 0;
+                        XfbSnapTake(&empty, k, w, h, lineBytes);
+                    }
+                    else changed = hash != empty.ref[k].hash;
+                    empty.ref[k].hash = hash;
+                    if (xfbTrace)
+                        CX_INFO("[xfbtrace] frame %u top %08X copy to %08X (%u copies, new %d) prims %u run %u hash %08X changed %d",
+                                (u32)s_sys.frames, top, cx_gpu_copy_dest(&s_sys), (u32)cx_gpu_xfb_copies(&s_sys), copyPic,
+                                (u32)empty.prims, empty.run, hash, changed);
+                    if (changed)
+                    {
+                        g_xbRamXfbW = w;
+                        g_xbRamXfbH = h;
+                        g_xbRamXfbLine = lineBytes;
+                        XfbSnapGrow(&empty, k, w, h, lineBytes);
+                        g_xbRamXfbX0 = empty.ref[k].x0;
+                        g_xbRamXfbX1 = empty.ref[k].x1;
+                        g_xbRamXfbY0 = empty.ref[k].y0;
+                        g_xbRamXfbY1 = empty.ref[k].y1;
+                        ramPic = 1;
+                        empty.ref[k].live = 1;
+                        empty.ref[k].changed = s_sys.frames;
+                        if (!ramTold)
+                        {
+                            ramTold = 1;
+                            CX_WARN("[doctor] display copies with nothing drawn and the CPU writes the XFB: pictures shown from RAM "
+                                    "(frame %u; ramxfb=0 turns this off)", (u32)s_sys.frames);
+                        }
+                    }
+                    else if (copyPic && empty.ref[k].live && cx_gpu_copy_dest(&s_sys) == (top & g_cxRamMask) &&
+                             s_sys.frames - empty.ref[k].changed > 10)
+                    {
+                        empty.ref[k].live = 0;
+                        XfbSnapTake(&empty, k, w, h, lineBytes);
+                    }
+                    empty.live = empty.ref[k].live;
+                    if (empty.live) copyPic = 0;
+                }
+            }
             if (copyPic)
             {
                 lastCopyFrame = s_sys.frames;
                 ramRefSet = 0;
             }
-            else if (gx && !crashed && s_ramXfb && s_sys.frames != lastRamFrame &&
+            else if (gx && !crashed && s_ramXfb && !empty.live && s_sys.frames != lastRamFrame &&
                      s_sys.frames - lastCopyFrame >= (u64)(s_ramXfb == 2 ? 20 : 3))
             {
                 u32 w, h, lineBytes, top = cx_vi_xfb_top(&s_sys), hash;
@@ -4622,6 +4822,7 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
                     g_xbRamXfbW = w;
                     g_xbRamXfbH = h;
                     g_xbRamXfbLine = lineBytes;
+                    g_xbRamXfbX1 = 0;
                     ramPic = 1;
                     if (s_ramXfb == 2 && !ramTold)
                     {
@@ -4699,7 +4900,7 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
             }
             if (s_speedLimit && !crashed)
             {
-                static u64 refCycles, refQpc;
+                u64 &refCycles = s_limitCycles, &refQpc = s_limitQpc;
                 u64 emuTicks = s_sys.cpu.cycles >= refCycles
                                    ? (u64)((double)(s_sys.cpu.cycles - refCycles) * (double)f.QuadPart / (double)cx_hz())
                                    : 0;
@@ -4734,6 +4935,59 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
                         refQpc = (u64)t1.QuadPart - late;
                     }
                 }
+                if (s_dithHigh || g_cxSkipMax)
+                {
+                    u64 emu = refQpc + (u64)((double)(s_sys.cpu.cycles - refCycles) * (double)f.QuadPart / (double)cx_hz());
+                    double late = (double)((s64)((u64)t1.QuadPart - emu)) * 1000.0 / (double)f.QuadPart;
+                    int low = (int)g_cxClockPct == s_dithLow;
+                    g_cxSkipLate = late > (g_cxSkipLate ? 4.0 : 14.0);
+                    if (g_cxSkipMax && useJit)
+                    {
+                        static u64 q0, c0, w0s, k0;
+                        static int tried, hold, holdLen = 4;
+                        double sec = (double)((u64)t1.QuadPart - q0) / (double)f.QuadPart;
+                        if (!q0 || s_sys.cpu.cycles < c0 || sec > 1.5 || sec >= 0.5)
+                        {
+                            u64 skips = s_sys.jit->stats.drawSkips - k0;
+                            if (q0 && s_sys.cpu.cycles >= c0 && sec <= 1.5)
+                            {
+                                double sp = (double)(s_sys.cpu.cycles - c0) / (double)cx_hz() / sec;
+                                double waited = (double)(s_presentWait - w0s) / (sec * 49.875e6);
+                                if (hold) hold--;
+                                if (tried)
+                                {
+                                    tried = 0;
+                                    if (skips > 2)
+                                    {
+                                        hold = holdLen;
+                                        if (holdLen < 128) holdLen *= 2;
+                                    }
+                                    else holdLen = 4;
+                                }
+                                if (!hold && skips > 2 && sp >= 0.985 && waited >= (g_cxDrawSpan[3] ? 0.05 : 0.25))
+                                {
+                                    refCycles = s_sys.cpu.cycles;
+                                    refQpc = (u64)t1.QuadPart;
+                                    g_cxSkipLate = 0;
+                                    tried = 1;
+                                    CX_INFO("[perf] game frame skip: full speed with %.0f%% of the time waited out, the lateness forgotten", waited * 100.0);
+                                }
+                            }
+                            q0 = (u64)t1.QuadPart;
+                            c0 = s_sys.cpu.cycles;
+                            w0s = s_presentWait;
+                            k0 = s_sys.jit->stats.drawSkips;
+                        }
+                    }
+                    if (!s_dithHigh) low = -1;
+                    s_dithSlices++;
+                    s_dithLowSlices += low > 0;
+                    if (low >= 0 && (low ? late < 3.0 : late > 12.0))
+                    {
+                        ClockPut((u32)(low ? s_dithHigh : s_dithLow), lastCycles);
+                        s_dithChanges++;
+                    }
+                }
             }
             drawAge = (double)(t1.QuadPart - tDraw.QuadPart) / (double)f.QuadPart;
         } while (!crashed && drawAge < 0.25 && !menuRequest && !leave);
@@ -4752,7 +5006,12 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
         if (secs - lastSecs >= 1.0)
         {
             double dt = secs - lastSecs;
-            speed = (double)(s_sys.cpu.cycles - lastCycles) / dt / (double)cx_hz() * 100.0;
+            double ranCycles = (double)(s_sys.cpu.cycles - lastCycles);
+            speed = ranCycles / dt / (double)cx_hz() * 100.0;
+            if (s_clockSecs > 0 && s_clockAt >= lastCycles && s_clockAt <= s_sys.cpu.cycles)
+                speed = (s_clockSecs + (double)(s_sys.cpu.cycles - s_clockAt) / (double)cx_hz()) / dt * 100.0;
+            s_clockSecs = 0;
+            s_clockAt = 0;
             fps = (double)(s_sys.frames - lastFrames) / dt;
             {
                 static u32 lastDrop;
@@ -4762,6 +5021,11 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
                 u32 nCopies = copies > lastCopies ? (u32)(copies - lastCopies) : 0, nDrop = drop - lastDrop;
                 gamePps = (double)shown / dt;
                 gameFps = gamePps * (nCopies ? (double)(nCopies > nDrop ? nCopies - nDrop : 0) / nCopies : 1.0);
+                if ((g_cxDrawFn || g_cxDrawFnPc || g_cxDrawSpan[0]) && nDrop && nCopies > nDrop)
+                {
+                    u32 drawn = nCopies - nDrop;
+                    gameFps = (double)(drawn < shown ? drawn : shown) / dt;
+                }
                 lastDrop = drop;
                 lastCopies = copies;
             }
@@ -4846,30 +5110,122 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
                     }
                     lastThp = g_cxThpStats.decoded;
                 }
-                if ((g_cxDrawSkip || g_cxDrawFn || g_cxDrawFnPc) && s_frameSkip)
+                if (g_cxDrawStep && !g_cxDrawFnPc && s_frameSkip < 0)
                 {
-                    static int tried, hold;
-                    static u64 lastLimit2, lastSkips;
+                    static int easy, late;
+                    static u64 lastLimit3, lastPresent3, lastSkips3;
+                    double spare = (double)(s_limitWait - lastLimit3 + s_presentWait - lastPresent3) / (dt * 49.875e6) * 100.0;
+                    int was = g_cxStepSkip;
+                    lastLimit3 = s_limitWait;
+                    lastPresent3 = s_presentWait;
+                    late = speed < 98.0 ? late + 1 : 0;
+                    if (speed < 50.0) late = 0;
+                    if (late && (spare < 3.0 || late >= 2))
+                    {
+                        g_cxStepSkip += speed < 88.0 ? 2 : 1;
+                        if (g_cxStepSkip > 6) g_cxStepSkip = 6;
+                        easy = late = 0;
+                    }
+                    else if (g_cxStepSkip && spare > 7.0)
+                    {
+                        if (++easy >= 2) g_cxStepSkip--, easy = 0;
+                    }
+                    else easy = 0;
+                    if (useJit && (was != g_cxStepSkip || s_sys.jit->stats.drawSkips != lastSkips3))
+                        CX_INFO("[perf] game frame skip %d steps in 8 (%llu left out so far, %.1f%% of the time to spare)", g_cxStepSkip,
+                                (unsigned long long)s_sys.jit->stats.drawSkips, spare);
+                    if (useJit) lastSkips3 = s_sys.jit->stats.drawSkips;
+                }
+                else if ((g_cxDrawFn || g_cxDrawFnPc || g_cxDrawSpan[0]) && s_frameSkip < 0 && s_skipByLate)
+                {
+                    static int under;
+                    static u64 lastSkips4;
+                    int was = g_cxSkipMax;
+                    under = speed >= 78.0 ? 0 : under + 1;
+                    g_cxSkipMax = under >= 5 ? 1 : 2;
+                    {
+                        static int one, easy, hold, holdLen = 8;
+                        static u64 lastPresent4, lastLimit4;
+                        double waited4 = (double)(s_presentWait - lastPresent4 + s_limitWait - lastLimit4) / (dt * 49.875e6) * 100.0;
+                        int skips = useJit && s_sys.jit->stats.drawSkips > lastSkips4 + 2;
+                        lastPresent4 = s_presentWait;
+                        lastLimit4 = s_limitWait;
+                        if (hold) hold--;
+                        if (one)
+                        {
+                            easy = speed < 96.0 ? easy + 1 : 0;
+                            if (easy >= 2 || speed < 85.0)
+                            {
+                                if (one > 20) holdLen = 8;
+                                one = easy = 0;
+                                hold = holdLen;
+                                if (holdLen < 64) holdLen *= 2;
+                            }
+                            else one++;
+                        }
+                        else
+                        {
+                            easy = s_skipTryOne && skips && speed >= 97.0 && waited4 >= 16.0 ? easy + 1 : 0;
+                            if (easy >= 2 && !hold) one = 1, easy = 0;
+                        }
+                        if (one) g_cxSkipMax = 1;
+                    }
+                    {
+                        static int low, loose;
+                        static u64 lastSteps, lastCyc;
+                        double emuSec = (double)(s_sys.cpu.cycles - lastCyc) / (double)cx_hz();
+                        double steps = useJit && emuSec > 0.2 ? (double)(s_sys.jit->stats.drawSteps - lastSteps) / emuSec : 0.0;
+                        if (useJit) lastSteps = s_sys.jit->stats.drawSteps;
+                        lastCyc = s_sys.cpu.cycles;
+                        if (!s_skipFloor || steps > 40.0 || steps < 5.0) g_cxSkipGap = low = loose = 0;
+                        else
+                        {
+                            low = speed < 88.0 && !loose ? low + 1 : 0;
+                            if (low >= 5) loose = 30;
+                            else if (loose) loose--;
+                            g_cxSkipGap = loose ? 1 : 2;
+                        }
+                    }
+                    if (useJit && (was != g_cxSkipMax || s_sys.jit->stats.drawSkips != lastSkips4))
+                        CX_INFO("[perf] game frame skip when late, %d in a row at most: %llu left out (lists filled: %llu, preparations left out: %llu)", g_cxSkipMax,
+                                (unsigned long long)(s_sys.jit->stats.drawSkips - lastSkips4), (unsigned long long)s_sys.jit->stats.drawFills, (unsigned long long)s_sys.jit->stats.drawPreps);
+                    if (useJit) lastSkips4 = s_sys.jit->stats.drawSkips;
+                }
+                else if ((g_cxDrawSkip || g_cxDrawFn || g_cxDrawFnPc || g_cxDrawSpan[0]) && s_frameSkip)
+                {
+                    static int tried, hold, slow, holdLen = 20;
+                    static u64 lastLimit2, lastPresent2, lastSkips;
+                    int fn = g_cxDrawFn || g_cxDrawFnPc || g_cxDrawSpan[0];
                     double waited = (double)(s_limitWait - lastLimit2) / (dt * 49.875e6) * 100.0;
+                    double spare = waited + (double)(s_presentWait - lastPresent2) / (dt * 49.875e6) * 100.0;
                     int was = g_cxFrameSkip;
                     lastLimit2 = s_limitWait;
+                    lastPresent2 = s_presentWait;
+                    slow = speed < 97.0 ? slow + 1 : 0;
                     if (s_frameSkip > 0) g_cxFrameSkip = s_frameSkip;
                     else if (speed < 97.0)
                     {
-                        if (tried) hold = 20;
+                        if (tried)
+                        {
+                            hold = fn ? holdLen : 20;
+                            if (holdLen < 320) holdLen *= 2;
+                        }
                         tried = 0;
-                        if (g_cxFrameSkip < (g_cxDrawFn && speed < 78.0 ? 1 : 2)) g_cxFrameSkip++;
+                        if (fn && slow < 2 && (g_cxFrameSkip || speed >= 85.0)) {}
+                        else if (g_cxFrameSkip < (g_cxDrawFn && speed < 78.0 ? 1 : 2)) g_cxFrameSkip++;
                     }
                     else
                     {
+                        if (tried) holdLen = 20;
                         tried = 0;
                         if (hold) hold--;
-                        else if (g_cxFrameSkip > 0 && waited > 25.0)
+                        else if (g_cxFrameSkip > 0 && (waited > 25.0 || (fn && spare > 35.0)))
                         {
                             g_cxFrameSkip--;
                             tried = 1;
                         }
                     }
+                    if (was != g_cxFrameSkip) slow = 0;
                     if (useJit && (was != g_cxFrameSkip || s_sys.jit->stats.drawSkips != lastSkips))
                         CX_INFO("[perf] game frame skip %d of %d (%llu draw phases skipped so far)", g_cxFrameSkip, g_cxFrameSkip + 1,
                                 (unsigned long long)s_sys.jit->stats.drawSkips);
@@ -4886,27 +5242,71 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
                 }
                 else if (s_slowCpu && s_slowCpuFit && useJit)
                 {
-                    static int hold, tried, slow;
+                    static int hold, tried, slow, waits, renderFit, dithHold, dithSlow;
+                    static int dithNext;
                     static u64 lastLimit4, lastIdle;
                     static double since, downPps;
                     double waited = (double)(s_limitWait - lastLimit4) / (dt * 49.875e6);
                     double pres = s_dbg.presentWait / 100.0;
                     u64 idleNow = s_sys.jit->stats.idleCycles + s_sys.jit->stats.pollCycles + s_sys.jit->stats.waitCycles +
                                   s_sys.jit->stats.yieldCycles;
-                    double ran, busy = dt * (1.0 - waited - pres);
-                    int pct = (int)g_cxClockPct, want = pct;
+                    double ran, busy;
+                    int most = s_dbg.haveRender && s_dbg.render > 90.0 ? 2 : 3;
+                    int pct = s_dithHigh ? s_dithLow : (int)g_cxClockPct, want = pct;
+                    static u64 movieRows;
+                    int movieOff = s_slowCpuMovie && g_cxJitMovieRows == movieRows;
+                    movieRows = g_cxJitMovieRows;
+                    if (movieOff)
+                    {
+                        if (pct != 100)
+                        {
+                            cx_system_set_clock(&s_sys, 100);
+                            CX_INFO("[perf] slow CPU mode: emulated CPU %d%% -> 100%% (no movie)", pct);
+                        }
+                        s_slowCpuFitNew = 1;
+                        s_dithHigh = 0;
+                        lastLimit4 = s_limitWait;
+                    }
+                    else
+                    {
                     if (s_slowCpuFitNew)
                     {
                         s_slowCpuFitNew = 0;
-                        hold = tried = slow = 0;
+                        hold = tried = slow = waits = renderFit = dithHold = dithSlow = 0;
+                        dithNext = 0;
+                        s_dithHigh = 0;
                         since = downPps = 0;
                         lastIdle = idleNow;
                     }
-                    ran = speed / 100.0 * dt * (double)cx_hz() - (double)(idleNow >= lastIdle ? idleNow - lastIdle : 0);
+                    ran = ranCycles - (double)(idleNow >= lastIdle ? idleNow - lastIdle : 0);
                     lastLimit4 = s_limitWait;
                     lastIdle = idleNow;
                     since += dt;
-                    slow = speed < 95.0 && pres <= 0.2 ? slow + 1 : 0;
+                    if (s_dithHigh)
+                    {
+                        CX_INFO("[perf] clock alternation %d%% / %d%%: %u changes, %.0f%% of the slices at the low clock, %.0f%% of the time waited out", s_dithLow, s_dithHigh,
+                                s_dithChanges, s_dithSlices ? s_dithLowSlices * 100.0 / s_dithSlices : 0.0, waited * 100.0);
+                        {
+                            double lowPart = s_dithSlices ? (double)s_dithLowSlices / s_dithSlices : 0;
+                            dithNext = 0;
+                            if (lowPart < 0.08 && waited > 0.06 && speed >= 98.5) dithNext = s_dithHigh + (s_dithHigh / 16 > 2 ? s_dithHigh / 16 : 2);
+                            else if (lowPart > 0.35) dithNext = s_dithHigh - (s_dithHigh / 20 > 2 ? s_dithHigh / 20 : 2);
+                            if (dithNext > 100) dithNext = 100;
+                            if (dithNext && dithNext < s_dithLow + 3) dithNext = s_dithLow + 3;
+                        }
+                        dithSlow = speed < 97.0 ? dithSlow + 1 : 0;
+                        if (dithSlow >= 2)
+                        {
+                            ClockPut((u32)s_dithLow, s_sys.cpu.cycles);
+                            s_dithHigh = 0;
+                            dithHold = 20;
+                        }
+                    }
+                    s_dithChanges = s_dithSlices = s_dithLowSlices = 0;
+                    waits = speed < 95.0 && pres > 0.2 ? waits + 1 : 0;
+                    slow = speed < 95.0 && pres <= 0.2 ? slow + 1 : waits >= most ? 2 : 0;
+                    if (waits >= most) pres = 0;
+                    busy = dt * (1.0 - waited - pres);
                     if (ran > 0 && pres <= 0.2 && busy > 0.2 * dt && since >= 2.0)
                     {
                         double cap = ran / busy;
@@ -4936,14 +5336,53 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
                             }
                         }
                         else if ((slow >= 2 && fit < pct) || (speed >= 99.0 && fit >= pct + 2)) want = fit;
+                        if (want > pct && renderFit && s_dbg.haveRender && s_dbg.render > 1.0)
+                        {
+                            int room = (int)(pct * 95.0 / s_dbg.render);
+                            if (want > room) want = room, tried = 0;
+                            if (want < pct + 2) want = pct;
+                        }
+                        if (s_dithHigh && want > pct && want + 3 <= s_dithHigh)
+                        {
+                            if ((int)g_cxClockPct == s_dithLow) ClockPut((u32)want, s_sys.cpu.cycles);
+                            s_dithLow = pct = want;
+                        }
                         if (want != pct)
                         {
-                            cx_system_set_clock(&s_sys, (u32)want);
+                            if (want < pct && waits >= most) renderFit = 1;
+                            else if (want == 100) renderFit = 0;
+                            s_dithHigh = 0;
+                            ClockPut((u32)want, s_sys.cpu.cycles);
                             since = 0;
                             CX_INFO("[perf] slow CPU mode: emulated CPU %d%% -> %d%% (speed %.1f%%, %.0f M cycles a second of "
-                                    "game code, %.2f M a picture, %.1f pictures a second)", pct, want, speed, cap / 1e6,
-                                    perPic / 1e6, gameFps);
+                                    "game code, %.2f M a picture, %.1f pictures a second%s)", pct, want, speed, cap / 1e6,
+                                    perPic / 1e6, gameFps, waits >= most ? "; the render thread is the limit" : "");
                         }
+                        if (dithHold) dithHold--;
+                        if (want == pct && pct < 100 && s_clockDither && perPic > 0 && vps > 0)
+                        {
+                            double fields = perPic * vps / cap;
+                            int k = fields < 1.0 ? 1 : (int)fields;
+                            int high = (int)(perPic * 1.08 * vps / k / (double)g_cxCpuHz * 100.0 + 0.5);
+                            if (high > 100) high = 100;
+                            if (!s_dithHigh)
+                            {
+                                if (!dithHold && speed >= 98.5 && waited > 0.08 && high >= pct + 3)
+                                {
+                                    s_dithLow = pct;
+                                    s_dithHigh = high;
+                                    dithSlow = 0;
+                                    CX_INFO("[perf] slow CPU mode: the clock alternates %d%% / %d%% (a picture costs %.2f video frames, %.0f%% of the time "
+                                            "was waited out at %.1f pictures a second)", pct, high, fields, waited * 100.0, gameFps);
+                                }
+                            }
+                            else if (dithNext && dithNext != s_dithHigh)
+                            {
+                                if ((int)g_cxClockPct == s_dithHigh) ClockPut((u32)dithNext, s_sys.cpu.cycles);
+                                s_dithHigh = dithNext;
+                            }
+                        }
+                    }
                     }
                 }
                 else if (s_slowCpu)
@@ -5525,6 +5964,57 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
                                         (unsigned long long)(g_cxDlcStat[7] - q[7]), (unsigned long long)(g_cxDlcStat[15] - q[15]));
                             memcpy(q, g_cxDlcStat, sizeof(q));
                             {
+                                extern u64 g_cxDlcWhy[8];
+                                static u64 w[8];
+                                if (g_cxDlCache && g_cxDlcStat[12])
+                                    CX_INFO("[perf] display lists refused before, by reason: %llu small, %llu not geometry, %llu captures failed, "
+                                            "%llu store failed, %llu arrays changed", (unsigned long long)(g_cxDlcWhy[0] - w[0]),
+                                            (unsigned long long)(g_cxDlcWhy[1] - w[1]), (unsigned long long)(g_cxDlcWhy[2] - w[2]),
+                                            (unsigned long long)(g_cxDlcWhy[3] - w[3]), (unsigned long long)(g_cxDlcWhy[4] - w[4]));
+                                memcpy(w, g_cxDlcWhy, sizeof(w));
+                            }
+                            {
+                                static u64 r[2], y[8];
+                                if (g_cxGxRunWhy[0] != y[0])
+                                    CX_INFO("[perf] primitive runs: %llu offered, %llu drawn as one (%llu primitives joined); not taken: "
+                                            "%llu mixed format, %llu list capture, %llu z freeze, %llu other",
+                                            (unsigned long long)(g_cxGxRunWhy[0] - y[0]), (unsigned long long)(g_cxGxRunStat[0] - r[0]),
+                                            (unsigned long long)(g_cxGxRunStat[1] - r[1]), (unsigned long long)(g_cxGxRunWhy[1] - y[1]),
+                                            (unsigned long long)(g_cxGxRunWhy[3] - y[3]), (unsigned long long)(g_cxGxRunWhy[6] - y[6]),
+                                            (unsigned long long)(g_cxGxRunWhy[2] + g_cxGxRunWhy[4] + g_cxGxRunWhy[7] - y[2] - y[4] - y[7]));
+                                if (g_cxGxGapStat[0] | g_cxGxGapStat[2])
+                                {
+                                    static u32 gs[4], gn[256], gr[2][256];
+                                    char tx[200];
+                                    u32 tl = 0, a, b2;
+                                    tx[0] = 0;
+                                    for (a = 0; a < 6; a++)
+                                    {
+                                        u32 best = 0, bk = 0, bi = 0;
+                                        for (b2 = 0; b2 < 256; b2++)
+                                        {
+                                            u32 v0 = b2 == 0x61 || b2 == 0x08 ? 0 : g_cxGxGapNext[b2] - gn[b2];
+                                            u32 v1 = g_cxGxGapReg[0][b2] - gr[0][b2], v2 = g_cxGxGapReg[1][b2] - gr[1][b2];
+                                            if (v0 > best) best = v0, bk = 0, bi = b2;
+                                            if (v1 > best) best = v1, bk = 1, bi = b2;
+                                            if (v2 > best) best = v2, bk = 2, bi = b2;
+                                        }
+                                        if (!best) break;
+                                        if (tl < 160) tl += sprintf(tx + tl, " %s%02X:%u", bk == 1 ? "bp" : bk == 2 ? "cp" : "op", bi, best);
+                                        if (bk == 1) gr[0][bi] = g_cxGxGapReg[0][bi];
+                                        else if (bk == 2) gr[1][bi] = g_cxGxGapReg[1][bi];
+                                        else gn[bi] = g_cxGxGapNext[bi];
+                                    }
+                                    CX_INFO("[perf] between draws: %u commands that change nothing stepped over, %u draws joined; parse thread: %u dropped, %u draws joined; next after a draw:%s",
+                                            g_cxGxGapStat[0] - gs[0], g_cxGxGapStat[1] - gs[1], g_cxGxGapStat[2] - gs[2], g_cxGxGapStat[3] - gs[3], tx);
+                                    memcpy(gs, g_cxGxGapStat, sizeof(gs));
+                                    memcpy(gn, g_cxGxGapNext, sizeof(gn));
+                                    memcpy(gr, g_cxGxGapReg, sizeof(gr));
+                                }
+                                memcpy(r, g_cxGxRunStat, sizeof(r));
+                                memcpy(y, g_cxGxRunWhy, sizeof(y));
+                            }
+                            {
                                 extern u32 g_cxPhasePc[], g_cxPhaseN;
                                 extern u8 g_cxPhaseKind[];
                                 extern u64 g_cxPhaseStat[][3];
@@ -5578,9 +6068,9 @@ static int RunGame(IDirect3DDevice9 *dev, const char *path, const char *title, c
                         s_dbg.draws = gs.draws;
                         s_dbg.drawCalls = gs.drawCalls;
                         CX_INFO("[perf] xgx: %u draws (%u calls, %u vertices), %u presents, %u XFB (%u filtered) + %u EFB copies (%u "
-                                "sampled, %u into textures, %u of the depth), %u textures uploaded, %u shaders (%u failed); draws %.1f%% (textures %.1f%%, "
+                                "sampled, %u into textures, %u of the depth, %u dropped: other data there), %u textures uploaded, %u shaders (%u failed); draws %.1f%% (textures %.1f%%, "
                                 "decoding %.1f%%)",
-                                gs.draws, gs.drawCalls, gs.vertices, gs.presents, gs.xfbCopies, gs.xfbFiltered, gs.efbCopies, gs.efbCopyHits, gs.efbCopyParts, gs.efbCopyDepth,
+                                gs.draws, gs.drawCalls, gs.vertices, gs.presents, gs.xfbCopies, gs.xfbFiltered, gs.efbCopies, gs.efbCopyHits, gs.efbCopyParts, gs.efbCopyDepth, gs.copiesGone,
                                 gs.textureUploads, gs.shaderCompiles, gs.shaderFails, (double)gs.tDraw / all,
                                 (double)gs.tTexture / all, (double)gs.tDecode / all);
                         if (gs.dlcStores || gs.dlcFullV || gs.dlcFullI || gs.dlcTooBig)
@@ -6888,6 +7378,7 @@ int __cdecl main()
     if (!IniInt("game:\\harissacube.ini", "audio", 1)) { CX_INFO("[audio] off (audio=0)"); }
     else if (!xenia) xb_audio_init();
     { extern int s_voiceLog; s_voiceLog = IniInt("game:\\harissacube.ini", "audiolog", 0); }
+    { extern int s_audioFill; s_audioFill = IniInt("game:\\harissacube.ini", "audiofill", 1); }
     xb_audio_set_stretch(IniInt("game:\\harissacube.ini", "audiostretch", 1));
     {
         int at = IniInt("game:\\harissacube.ini", "audiothread", 4);
@@ -6971,6 +7462,7 @@ int __cdecl main()
     s_gpuWindow = (u32)IniInt("game:\\harissacube.ini", "gpuwindow", 131072);
     s_vtxParse = IniInt("game:\\harissacube.ini", "vtxparse", -1);
     s_xfSnap = IniInt("game:\\harissacube.ini", "xfsnap", -1);
+    g_cxGxSameState = IniInt("game:\\harissacube.ini", "rtsame", 1);
     s_render2 = IniInt("game:\\harissacube.ini", "render2", 2);
     s_render2Thread = IniInt("game:\\harissacube.ini", "render2thread", 4);
     s_render2Kb = (u32)IniInt("game:\\harissacube.ini", "render2kb", 4096);
@@ -7064,6 +7556,10 @@ int __cdecl main()
     g_gxZResolve = IniInt("game:\\harissacube.ini", "zresolve", 1);
     g_gxNoPix = IniInt("game:\\harissacube.ini", "rtnopix", 0);
     g_gxTexLowMb = IniInt("game:\\harissacube.ini", "texlowmb", 48);
+    g_gxTexDxt = IniInt("game:\\harissacube.ini", "texdxt", 1);
+    g_gxTexDxtMb = IniInt("game:\\harissacube.ini", "texdxtmb", 64);
+    g_gxMemHog = IniInt("game:\\harissacube.ini", "memhog", 0);
+    g_gxCopyCheck = IniInt("game:\\harissacube.ini", "copycheck", 1);
     g_gxCopyRam = IniInt("game:\\harissacube.ini", "copyram", 1);
     { extern int g_cxDepthCopyOld; g_cxDepthCopyOld = IniInt("game:\\harissacube.ini", "depthcopyold", 0); }
     g_gxXfbFilter = IniInt("game:\\harissacube.ini", "xfbfilter", 1);
@@ -7073,10 +7569,12 @@ int __cdecl main()
     g_gxNoCall = IniInt("game:\\harissacube.ini", "rtnocall", 0);
     g_gxDrawMode = IniInt("game:\\harissacube.ini", "rtdrawmode", 0);
     g_gxTexQuick = IniInt("game:\\harissacube.ini", "texquick", 64);
+    g_gxTexBusy = IniInt("game:\\harissacube.ini", "texbusy", 1);
     g_cxTexQuickFullForce = IniInt("game:\\harissacube.ini", "texfullkb", -1);
     g_cxTexQuickFmtForce = IniInt("game:\\harissacube.ini", "texfullfmt", -1);
     {
-        extern int g_cxWiiDiTiming;
+        extern int g_cxWiiDiTiming, g_cxDiSmallReads;
+        g_cxDiSmallReads = IniInt("game:\\harissacube.ini", "dismall", 1);
         g_cxWiiDiTiming = IniInt("game:\\harissacube.ini", "ditiming", 1);
     }
     {

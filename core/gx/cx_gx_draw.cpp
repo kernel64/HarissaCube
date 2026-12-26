@@ -30,6 +30,8 @@ enum
 
 static float xf_f(const CxGx *gx, u32 addr) { return gx->xff[addr]; }
 
+int g_cxGxSameState = 1;
+
 void cx_gx_xf_load(CxSystem *s, u32 addr, u32 count, const u8 *data)
 {
     u32 i;
@@ -53,6 +55,19 @@ void cx_gx_xf_load(CxSystem *s, u32 addr, u32 count, const u8 *data)
     if (g_cxGxDrawLogHi && s->gx->primitives <= g_cxGxDrawLogHi && ((a0 < 0x680 && a0 + count > 0x400) || (a0 < 0x84 && a0 + count > 0x78)))
         CX_INFO("[draw] (before %llu) XF load %03X x%u: first %08X", (unsigned long long)s->gx->primitives, a0, count,
                 cx_load_be32(data));
+    if (g_cxGxSameState && addr >= 0x1000)
+    {
+        u32 *xf = s->gx->xf, diff = 0;
+        for (i = 0; i < count; i++, addr++)
+            if (addr < CX_XF_SIZE)
+            {
+                u32 v = cx_load_be32(data + 4 * i);
+                diff |= v ^ xf[addr];
+                xf[addr] = v;
+            }
+        if (diff) cx_gx_vs_xf_written(s->gx, a0, count);
+        return;
+    }
     for (i = 0; i < count; i++, addr++)
         if (addr < CX_XF_SIZE) s->gx->xf[addr] = cx_load_be32(data + 4 * i);
     cx_gx_vs_xf_written(s->gx, a0, count);
@@ -2772,6 +2787,7 @@ u64 g_cxGxInterpDraws;
 static float *s_vsVtx;
 static u16 *s_vsIdx;
 static u32 s_vsVtxCap, s_vsIdxCap;
+static u32 s_preEach;
 static const u32 *s_pre;
 static u32 s_preStride;
 
@@ -3281,6 +3297,54 @@ static void dec_convert(float *v, u32 n, u32 stride)
         }
 }
 
+int g_cxGxRun = 2;
+u32 g_cxGxGapStat[4], g_cxGxGapNext[256], g_cxGxGapReg[2][256];
+u64 g_cxGxRunStat[2], g_cxGxRunWhy[8];
+static const u8 *const *s_runData;
+static const u32 *s_runN;
+static u32 s_runK, s_runTaken, s_runWN;
+static const CxGxRunWrite *s_runW;
+
+static CX_INLINE u32 run_writes(u32 *cpRegs, u32 r, u32 wi)
+{
+    for (; wi < s_runWN && s_runW[wi].at <= r; wi++) cpRegs[s_runW[wi].reg] = s_runW[wi].value;
+    return wi;
+}
+
+void cx_gx_run_offer(const u8 *const *data, const u32 *n, u32 k, const CxGxRunWrite *w, u32 nw)
+{
+    s_runW = w;
+    s_runWN = nw;
+    s_runData = data;
+    s_runN = n;
+    s_runK = k;
+    s_runTaken = 0;
+}
+
+u32 cx_gx_run_taken(void)
+{
+    u32 t = s_runTaken;
+    s_runK = 0;
+    s_runTaken = 0;
+    return t;
+}
+
+static int has_skipped(const CxSystem *s, u32 vat, const u8 *data, u32 n)
+{
+    const CxGPU *g = &s->gpu;
+    u32 lo = g->vcdLo, type = (lo >> 9) & 3, vs, off = 0, i, m;
+    if (!g_cxGxVtxSkip || type < 2) return 0;
+    vs = vsize(g, vat);
+    for (m = 0; m < 9; m++)
+        if (lo & (1u << m)) off++;
+    for (i = 0; i < n; i++)
+    {
+        const u8 *p = data + i * vs + off;
+        if (type == 2 ? p[0] == 0xFF : (p[0] == 0xFF && p[1] == 0xFF)) return 1;
+    }
+    return 0;
+}
+
 static CX_INLINE void hw_draw_vs(CxSystem *s, CxGxPipe *pipe, u32 prim, u32 vat, const u8 *data, u32 n)
 {
     static CxGxVsKey key;
@@ -3299,6 +3363,7 @@ static CX_INLINE void hw_draw_vs(CxSystem *s, CxGxPipe *pipe, u32 prim, u32 vat,
     u32 stride, i, m = 0, tris;
     u64 tp0 = DCLK ? DCLK() : 0, tp1 = 0;
     static u32 keyEpoch;
+    static int keyWide;
     if (n > 65535) n = 65535;
     if (keyEpoch != g_cxGxEpoch)
     {
@@ -3307,12 +3372,13 @@ static CX_INLINE void hw_draw_vs(CxSystem *s, CxGxPipe *pipe, u32 prim, u32 vat,
         ldLo = ldHi = ldA = ldB = ldC = ldMatA = ldMatB = ldVat = ldInputs = ~0u;
     }
     if (keyXf != gx->xfRegGen || keyLo != s->gpu.vcdLo || keyHi != s->gpu.vcdHi ||
-        keyScissor != s->gpu.bpRegs[BP_SCISSOR_OFFSET])
+        keyScissor != s->gpu.bpRegs[BP_SCISSOR_OFFSET] || keyWide != g_cxGxWidescreen)
     {
         cx_gx_vs_setup(s, vat, &key);
         s_vsKey = key;
         g_cxGxTicks[4]++;
         keyXf = gx->xfRegGen;
+        keyWide = g_cxGxWidescreen;
         keyLo = s->gpu.vcdLo;
         keyHi = s->gpu.vcdHi;
         keyScissor = s->gpu.bpRegs[BP_SCISSOR_OFFSET];
@@ -3489,12 +3555,40 @@ static CX_INLINE void hw_draw_vs(CxSystem *s, CxGxPipe *pipe, u32 prim, u32 vat,
         u32 base = 0;
         CxGxBackend *be = s->gxBackend;
         int direct = 0;
+        int run = s_runK && prim < 5 && !mixed && !merge && !s_cap.on && !s_pre && be->vsBegin && !s_vtx.check &&
+                  !g_cxGxVCache && !g_cxGxLoadScratch && !s_zfSeen;
+        if (s_runK && !run)
+            g_cxGxRunWhy[mixed ? 1 : merge ? 2 : s_cap.on ? 3 : s_pre ? 4 : s_zfSeen ? 6 : 7]++;
+        u32 runN = n, r;
+        if (run)
+        {
+            u32 runTris = tris;
+            for (r = 0; r < s_runK; r++)
+            {
+                u32 c = s_runN[r];
+                runN += c;
+                runTris += prim < 2 ? c / 4 * 2 : prim == 2 ? c / 3 : (c >= 3 ? c - 2 : 0);
+            }
+            if (runN > 65535) run = 0;
+            else
+            {
+                d.count = runN;
+                d.indexCount = runTris * 3;
+            }
+        }
         if (tp0) g_cxGxTicks[0] += DCLK() - tp0;
         if (g_cxGxPrefetch && !s_pre && n) loader_prefetch(s, ldp, data, n);
         if (be->vsBegin && (!s_vtx.check || s_pre))
         {
             u64 t0 = DCLK ? DCLK() : 0;
             float *p = be->vsBegin(be->user, pipe, &d, &x, &base);
+            if (!p && run)
+            {
+                run = 0;
+                d.count = n;
+                d.indexCount = tris * 3;
+                p = be->vsBegin(be->user, pipe, &d, &x, &base);
+            }
             if (DCLK) s->gpu.ticksBackend += DCLK() - t0;
             if (p)
             {
@@ -3507,6 +3601,7 @@ static CX_INLINE void hw_draw_vs(CxSystem *s, CxGxPipe *pipe, u32 prim, u32 vat,
             else
                 x = s_vsIdx;
         }
+        if (!direct) run = 0;
         if (tp0) tp1 = DCLK();
         const float *vc = NULL;
         u64 vck = 0;
@@ -3538,7 +3633,17 @@ static CX_INLINE void hw_draw_vs(CxSystem *s, CxGxPipe *pipe, u32 prim, u32 vat,
         else if (loaderFn)
         {
             loaderFn(data, n, (u32 *)dst, s->bus.ram, s->gpu.cpRegs);
-            if (s_dcN) dec_convert(dst, n, stride);
+            if (run)
+            {
+                u32 at = n, wi = 0;
+                for (r = 0; r < s_runK; r++)
+                {
+                    wi = run_writes(s->gpu.cpRegs, r, wi);
+                    if (s_runN[r]) loaderFn(s_runData[r], s_runN[r], (u32 *)(dst + at * stride), s->bus.ram, s->gpu.cpRegs);
+                    at += s_runN[r];
+                }
+            }
+            if (s_dcN) dec_convert(dst, run ? runN : n, stride);
             if (s_vtx.check)
             {
                 static float *ref;
@@ -3568,7 +3673,17 @@ static CX_INLINE void hw_draw_vs(CxSystem *s, CxGxPipe *pipe, u32 prim, u32 vat,
         else
         {
             run_loader(s, ldp, data, n, dst);
-            if (s_dcN) dec_convert(dst, n, stride);
+            if (run)
+            {
+                u32 at = n, wi = 0;
+                for (r = 0; r < s_runK; r++)
+                {
+                    wi = run_writes(s->gpu.cpRegs, r, wi);
+                    if (s_runN[r]) run_loader(s, ldp, s_runData[r], s_runN[r], dst + at * stride);
+                    at += s_runN[r];
+                }
+            }
+            if (s_dcN) dec_convert(dst, run ? runN : n, stride);
             g_cxGxInterpDraws++;
         }
         if (vcStore) vcache_put(vck, n * stride, dst);
@@ -3586,39 +3701,65 @@ static CX_INLINE void hw_draw_vs(CxSystem *s, CxGxPipe *pipe, u32 prim, u32 vat,
             u32 w = stride;
             for (i = 0; i < n; i++) dst[i * w + 3] = sl;
         }
-        switch (prim)
         {
-        case 0: case 1:
-            for (i = 0; i + 3 < n; i += 4)
+            u32 pn = n, pb = base, preLeft = 0;
+            if (s_pre && s_preEach && prim >= 3 && prim < 5)
             {
-                u32 v0 = base + i;
-                x[m++] = (u16)v0, x[m++] = (u16)(v0 + 1), x[m++] = (u16)(v0 + 2);
-                x[m++] = (u16)v0, x[m++] = (u16)(v0 + 2), x[m++] = (u16)(v0 + 3);
+                pn = s_preEach;
+                preLeft = n - pn;
             }
-            break;
-        case 2:
-            for (i = 0; i + 2 < n; i += 3) x[m++] = (u16)(base + i), x[m++] = (u16)(base + i + 1), x[m++] = (u16)(base + i + 2);
-            break;
-        case 3:
-            for (i = 2; i < n; i++)
+            for (r = 0;; r++)
             {
-                if (i & 1) x[m++] = (u16)(base + i - 1), x[m++] = (u16)(base + i - 2), x[m++] = (u16)(base + i);
-                else x[m++] = (u16)(base + i - 2), x[m++] = (u16)(base + i - 1), x[m++] = (u16)(base + i);
+                switch (prim)
+                {
+                case 0: case 1:
+                    for (i = 0; i + 3 < pn; i += 4)
+                    {
+                        u32 v0 = pb + i;
+                        x[m++] = (u16)v0, x[m++] = (u16)(v0 + 1), x[m++] = (u16)(v0 + 2);
+                        x[m++] = (u16)v0, x[m++] = (u16)(v0 + 2), x[m++] = (u16)(v0 + 3);
+                    }
+                    break;
+                case 2:
+                    for (i = 0; i + 2 < pn; i += 3) x[m++] = (u16)(pb + i), x[m++] = (u16)(pb + i + 1), x[m++] = (u16)(pb + i + 2);
+                    break;
+                case 3:
+                    for (i = 2; i < pn; i++)
+                    {
+                        if (i & 1) x[m++] = (u16)(pb + i - 1), x[m++] = (u16)(pb + i - 2), x[m++] = (u16)(pb + i);
+                        else x[m++] = (u16)(pb + i - 2), x[m++] = (u16)(pb + i - 1), x[m++] = (u16)(pb + i);
+                    }
+                    break;
+                default:
+                    for (i = 2; i < pn; i++) x[m++] = (u16)pb, x[m++] = (u16)(pb + i - 1), x[m++] = (u16)(pb + i);
+                    break;
+                }
+                if (preLeft)
+                {
+                    pb += pn;
+                    preLeft -= pn;
+                    continue;
+                }
+                if (!run || r >= s_runK) break;
+                pb += pn;
+                pn = s_runN[r];
             }
-            break;
-        default:
-            for (i = 2; i < n; i++) x[m++] = (u16)base, x[m++] = (u16)(base + i - 1), x[m++] = (u16)(base + i);
-            break;
         }
         if (tp0)
         {
-            g_cxGxTicks[3] += n;
+            g_cxGxTicks[3] += run ? runN : n;
             g_cxGxTicks[2]++;
         }
         if (s_cap.on) cap_add(mixed ? mkey.inputs : key.inputs, mixed ? stride + 8 : stride, dst, n, x, m, base);
         if (direct)
         {
-            be->vsEnd(be->user, n, m);
+            be->vsEnd(be->user, run ? runN : n, m);
+            if (run)
+            {
+                s_runTaken = s_runK;
+                g_cxGxRunStat[0]++;
+                g_cxGxRunStat[1] += s_runK;
+            }
             if (tp0) g_cxGxTicks[1] += DCLK() - tp1;
             return;
         }
@@ -3647,10 +3788,11 @@ int cx_gx_dl_replay(CxSystem *s, u32 cmd, const u8 *data, u32 n, const CxGxDlCac
     return s_replayDone;
 }
 
-void cx_gx_hw_draw_pre(CxSystem *s, u32 cmd, const u32 *v, u32 n, u32 stride)
+void cx_gx_hw_draw_pre(CxSystem *s, u32 cmd, const u32 *v, u32 n, u32 stride, u32 each)
 {
     if (!s->gxBackend || !s->gxBackend->drawVs) return;
     s_pre = v;
+    s_preEach = each;
     s_preStride = stride;
     cx_gx_hw_draw(s, cmd, NULL, n);
     s_pre = NULL;
@@ -3722,6 +3864,18 @@ void cx_gx_hw_draw(CxSystem *s, u32 cmd, const u8 *data, u32 n)
     Vtx v;
     Out o;
     u64 t0 = DCLK ? DCLK() : 0, t1, t2;
+    if (s_runK)
+    {
+        u32 r;
+        g_cxGxRunWhy[0]++;
+        if (prim >= 5 || !n || has_skipped(s, vat, data, n)) s_runK = 0;
+        for (r = 0; r < s_runK; r++)
+            if (has_skipped(s, vat, s_runData[r], s_runN[r]))
+            {
+                s_runK = 0;
+                break;
+            }
+    }
     data = skip_vertices(s, vat, data, &n);
     data0 = data;
     if (!be || !n) return;
@@ -3805,6 +3959,12 @@ void cx_gx_hw_draw(CxSystem *s, u32 cmd, const u8 *data, u32 n)
         }
         s->gpu.hwDraws++;
         s->gpu.hwVertices += n;
+        if (s_runTaken)
+        {
+            u32 r;
+            s->gpu.hwDraws += s_runTaken;
+            for (r = 0; r < s_runTaken; r++) s->gpu.hwVertices += s_runN[r];
+        }
         if (s_zfSeen && prim < 5 && !s_replay && !((pipe.genMode >> 19) & 1)) zslope_update(s, data0, vat, n);
         return;
     }

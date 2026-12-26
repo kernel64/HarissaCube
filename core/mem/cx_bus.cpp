@@ -123,6 +123,7 @@ static void unmapped(CxBus *b, const char *what, u32 addr, u32 value, int size)
 
 CxMmioBlock g_cxWiiRegs;
 static u32 s_efbLogged;
+u32 g_cxEfbPeekZ;
 
 u32 cx_bus_read_io(CxBus *b, u32 addr, int size)
 {
@@ -147,7 +148,7 @@ u32 cx_bus_read_io(CxBus *b, u32 addr, int size)
         if (s_efbLogged++ < 16)
             CX_INFO("[bus] EFB peek of %d bytes at 0x%08X (%s, x %u y %u): not emulated, 0", size, addr,
                     (addr & 0x00400000u) ? "depth" : "colour", (addr >> 2) & 0x3FF, (addr >> 12) & 0x3FF);
-        return 0;
+        return (addr & 0x00400000u) ? g_cxEfbPeekZ : 0;
     }
     else if ((addr & 0xFFFFC000u) == 0xE0000000u)
     {
