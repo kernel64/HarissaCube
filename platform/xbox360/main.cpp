@@ -55,16 +55,19 @@
 extern "C" VOID NTAPI KeSweepIcacheRange(PVOID Address, SIZE_T Size);
 
 #define JIT_BYTES (32u * 1024u * 1024u)
-#pragma section(".jitc", read, write, execute)
-__declspec(allocate(".jitc")) static unsigned int s_jitMem[JIT_BYTES / 4] = { 1 };
+#pragma bss_seg(".jitc")
+static unsigned int s_jitMem[JIT_BYTES / 4];
+#pragma bss_seg()
 #define VTXJIT_BYTES (1024u * 1024u)
-#pragma section(".jitv", read, write, execute)
-__declspec(allocate(".jitv")) static unsigned int s_vtxMem[VTXJIT_BYTES / 4] = { 1 };
+#pragma bss_seg(".jitv")
+static unsigned int s_vtxMem[VTXJIT_BYTES / 4];
+#pragma bss_seg()
 static int s_vtxJit = 1;
 #define CORE2_BYTES (4u * 1024u * 1024u)
 #define SPLIT_BYTES (24u * 1024u * 1024u)
-#pragma section(".jitb", read, write, execute)
-__declspec(allocate(".jitb")) static unsigned int s_core2Mem[SPLIT_BYTES / 4] = { 1 };
+#pragma bss_seg(".jitb")
+static unsigned int s_core2Mem[SPLIT_BYTES / 4];
+#pragma bss_seg()
 
 static void FlushIcache(void *p, u32 size)
 {

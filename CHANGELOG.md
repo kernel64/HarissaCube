@@ -1,5 +1,14 @@
 # Changes
 
+## 0.2.2 beta (2026-12-27)
+
+**Fix for softmodded consoles**
+
+- Fixes a signature problem that stopped 0.2.1 from starting on softmodded consoles, such as Ringworm and Peer
+  Pressure ("The game couldn't start", #84, #85).
+- Nothing else changes in the emulator: games run as in 0.2.1. If 0.2.1 starts on your console, you do not need to update.
+- The zip now holds one `HarissaCube` folder with everything in it.
+
 ## 0.2.1 beta (2026-12-26)
 
 The region in brackets is the version of the game that was tested. Other versions can run differently.
